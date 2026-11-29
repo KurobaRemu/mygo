@@ -758,7 +758,8 @@ func (v *view) linkAt(x float32, y float64) string {
 	}
 	at, spanStart := 0, 0
 	link := ""
-	for _, r := range para.runs {
+	found := ""
+	seqEach(para.runs, 0, func(_ int, r *attrRun) bool {
 		end := min(at+r.n, para.n)
 		url := ""
 		if r.a.Attachment == nil {
@@ -766,14 +767,16 @@ func (v *view) linkAt(x float32, y float64) string {
 		}
 		if url != link {
 			if link != "" && hitDoc(spanStart, at) {
-				return link
+				found = link
+				return false
 			}
 			spanStart, link = at, url
 		}
 		at = end
-		if at >= para.n {
-			break
-		}
+		return at < para.n
+	})
+	if found != "" {
+		return found
 	}
 	if link != "" && hitDoc(spanStart, at) {
 		return link

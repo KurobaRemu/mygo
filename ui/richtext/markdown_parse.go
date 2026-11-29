@@ -89,7 +89,7 @@ func (b *textBuilder) endWith(a Attributes) {
 	b.room(1)
 	b.slab = appendRunFrom(b.slab, b.from, attrRun{1, a})
 	runs := b.slab[b.from:len(b.slab):len(b.slab)]
-	b.paras = append(b.paras, richPara{id: paraIDs.Add(1), style: b.style.normalized(), n: b.n, runs: runs})
+	b.paras = append(b.paras, richPara{id: paraIDs.Add(1), style: b.style.normalized(), n: b.n, runs: seqBuild(runs)})
 	b.open = false
 }
 

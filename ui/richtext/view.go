@@ -5,7 +5,6 @@ import (
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
-	"unsafe"
 	"weak"
 
 	"github.com/egoist/mygo/internal/l10n"
@@ -246,8 +245,7 @@ type paraView struct {
 	marker       string
 	markerLayout *ui.TextLayout
 	id           uint64
-	runs         *attrRun
-	nruns        int
+	runs         *seq[attrRun]
 	style        ParagraphStyle
 	compose      string
 	at           int
@@ -769,12 +767,8 @@ func (v *view) paraLayout(p int) *paraView {
 			compose, at = v.compose, v.caret-v.shown.paraStart(p)
 		}
 	}
-	var first *attrRun
-	if len(para.runs) > 0 {
-		first = unsafe.SliceData(para.runs)
-	}
 	indent := v.firstLine(p, para.style)
-	if pv.layout != nil && pv.id == para.id && pv.runs == first && pv.nruns == len(para.runs) && pv.style == para.style && pv.compose == compose && pv.at == at && pv.indent == indent {
+	if pv.layout != nil && pv.id == para.id && pv.runs == para.runs && pv.style == para.style && pv.compose == compose && pv.at == at && pv.indent == indent {
 		// The space around it follows its neighbours, which may have
 		// changed without it: a code block's last line, the first heading,
 		// a body paragraph after one that became a heading.
@@ -811,7 +805,7 @@ func (v *view) paraLayout(p int) *paraView {
 		}
 		off = end
 	}
-	for _, run := range para.runs {
+	seqEach(para.runs, 0, func(_ int, run *attrRun) bool {
 		n := min(run.n, para.n-done)
 		if compose != "" && done <= at && at < done+n {
 			add(at-done, run.a)
@@ -822,10 +816,8 @@ func (v *view) paraLayout(p int) *paraView {
 			add(n, run.a)
 		}
 		done += n
-		if done >= para.n {
-			break
-		}
-	}
+		return done < para.n
+	})
 	if compose != "" {
 		spans = append(spans, v.look.span(compose, typing, para.style))
 	}
@@ -854,7 +846,7 @@ func (v *view) paraLayout(p int) *paraView {
 	} else {
 		v.hs.add(p, float64(h), -1)
 	}
-	*pv = paraView{layout: l, units: units, id: para.id, runs: first, nruns: len(para.runs), style: para.style,
+	*pv = paraView{layout: l, units: units, id: para.id, runs: para.runs, style: para.style,
 		compose: composed, at: at, h: h, space: above + below, indent: indent}
 	return pv
 }

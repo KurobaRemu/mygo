@@ -204,6 +204,22 @@ func TestPasteFromMarkdownView(t *testing.T) {
 	}
 }
 
+// checkLeafCaps checks that no leaf of s retains spare slab capacity.
+func checkLeafCaps(t *testing.T, s *seq[attrRun], label string) {
+	t.Helper()
+	if s == nil {
+		return
+	}
+	if s.left == nil {
+		if cap(s.items) != len(s.items) {
+			t.Fatalf("%s: cap(items)=%d, want len=%d (must not alias slab)", label, cap(s.items), len(s.items))
+		}
+		return
+	}
+	checkLeafCaps(t, s.left, label)
+	checkLeafCaps(t, s.right, label)
+}
+
 // assertExactText checks that got and want match in invariants, plain text,
 // paragraph styles, runs, and trailing end-of-paragraph attributes.
 func assertExactText(t *testing.T, name string, got, want Text) {
@@ -215,22 +231,21 @@ func assertExactText(t *testing.T, name string, got, want Text) {
 	ws := want.seq()
 	seqEach(got.seq(), 0, func(i int, p *richPara) bool {
 		q := seqAt(ws, i)
-		if p.style != q.style || p.n != q.n || len(p.runs) != len(q.runs) {
+		if p.style != q.style || p.n != q.n || seqLen(p.runs) != seqLen(q.runs) {
 			t.Fatalf("%s: para %d: got style=%+v n=%d runs=%d, want style=%+v n=%d runs=%d",
-				name, i, p.style, p.n, len(p.runs), q.style, q.n, len(q.runs))
+				name, i, p.style, p.n, seqLen(p.runs), q.style, q.n, seqLen(q.runs))
 		}
-		if cap(p.runs) != len(p.runs) {
-			t.Fatalf("%s: para %d: cap(runs)=%d, want len=%d (must not alias slab)", name, i, cap(p.runs), len(p.runs))
-		}
-		for k := range p.runs {
-			a, b := p.runs[k], q.runs[k]
+		checkLeafCaps(t, p.runs, fmt.Sprintf("%s: para %d", name, i))
+		seqEach(p.runs, 0, func(k int, ar *attrRun) bool {
+			a, b := *ar, *seqAt(q.runs, k)
 			aAtt, bAtt := a.a.Attachment, b.a.Attachment
 			a.a.Attachment, b.a.Attachment = nil, nil
 			if a != b || (aAtt == nil) != (bAtt == nil) || (aAtt != nil && (aAtt.Name != bAtt.Name || aAtt.URL != bAtt.URL)) {
 				t.Fatalf("%s: para %d run %d: got %+v att=%+v, want %+v att=%+v",
 					name, i, k, a, aAtt, b, bAtt)
 			}
-		}
+			return true
+		})
 		return true
 	})
 }
@@ -327,9 +342,7 @@ func TestParseMarkdownSlabInvariants(t *testing.T) {
 		got := ParseMarkdown(benchMarkdown(500))
 		checkInvariants(t, got)
 		seqEach(got.seq(), 0, func(i int, p *richPara) bool {
-			if cap(p.runs) != len(p.runs) {
-				t.Fatalf("para %d: cap(runs)=%d, want len=%d", i, cap(p.runs), len(p.runs))
-			}
+			checkLeafCaps(t, p.runs, fmt.Sprintf("para %d", i))
 			return true
 		})
 	})
@@ -345,9 +358,7 @@ func TestParseMarkdownSlabInvariants(t *testing.T) {
 			t.Fatalf("ParagraphCount=%d, want 1", got.ParagraphCount())
 		}
 		p := seqAt(got.seq(), 0)
-		if cap(p.runs) != len(p.runs) {
-			t.Fatalf("cap(runs)=%d, want len=%d", cap(p.runs), len(p.runs))
-		}
+		checkLeafCaps(t, p.runs, "single_para_exceeding_slab")
 		wantRuns := make([]Run, 0, 2*repeats)
 		bold := Attributes{Weight: 700}
 		for i := range repeats {
