@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -234,4 +235,39 @@ func BenchmarkParseMarkdown(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkAccessLargeDoc measures building the accessibility node of a
+// large document, both with many formatted paragraphs and with one long
+// paragraph.
+func BenchmarkAccessLargeDoc(b *testing.B) {
+	for _, n := range benchParagraphs {
+		b.Run(fmt.Sprintf("paras/%d", n), func(b *testing.B) {
+			doc := NewDocument(longText(n))
+			tt := ui.NewTester(func(c *ui.Context) { Editor(c, doc).Fill() }, 1000, 800)
+			mid := doc.Text().Len() / 2
+			doc.SetSelection(mid, mid)
+			tt.Frame()
+			v := doc.laidOut()
+			var node platform.AccessNode
+			b.ReportAllocs()
+			for b.Loop() {
+				v.access(&node)
+			}
+		})
+	}
+	b.Run("single_para/128k", func(b *testing.B) {
+		text := NewText(strings.Repeat("The quick brown fox jumps over the lazy dog. ", 3000))
+		doc := NewDocument(text)
+		tt := ui.NewTester(func(c *ui.Context) { Editor(c, doc).Fill() }, 1000, 800)
+		mid := doc.Text().Len() / 2
+		doc.SetSelection(mid, mid)
+		tt.Frame()
+		v := doc.laidOut()
+		var node platform.AccessNode
+		b.ReportAllocs()
+		for b.Loop() {
+			v.access(&node)
+		}
+	})
 }

@@ -1344,11 +1344,26 @@ func (v *view) contentPoint(x, y float32) (float32, float64) {
 // selection returns the selection, in order.
 func (v *view) selection() (int, int) { return min(v.selAnchor, v.caret), max(v.selAnchor, v.caret) }
 
+// Large documents give assistive technology a bounded window around the
+// viewport and the caret instead of the whole text.
+const (
+	accessFullRunes      = 64 << 10
+	accessFullParagraphs = 512
+	accessWindowRunes    = 16 << 10
+	accessParaRunes      = 4 << 10
+	accessWindowParas    = 8
+)
+
 // access describes the editor to assistive technology: its text, and the
 // selection.
 func (v *view) access(n *platform.AccessNode) {
-	n.Value = v.shown.String()
-	n.SelStart, n.SelEnd = v.selection()
+	if v.shown.Len() > accessFullRunes || v.shown.ParagraphCount() > accessFullParagraphs {
+		v.accessWindow(n)
+	} else {
+		n.Value = v.shown.String()
+		n.SelStart, n.SelEnd = v.selection()
+		n.TextRuns = v.accessRuns(n.TextRuns[:0], 0, v.shown.Len())
+	}
 	n.States |= platform.AccessMultiline
 	if v.opts.ReadOnly {
 		n.States |= platform.AccessReadOnly
@@ -1356,47 +1371,138 @@ func (v *view) access(n *platform.AccessNode) {
 	if v.shown.Len() == 0 {
 		n.Placeholder = v.opts.Placeholder
 	}
-	n.TextRuns = v.accessRuns(n.TextRuns[:0])
 }
 
-// accessRuns appends the runs of the text that have formats, as screen
-// readers read them: the attributes as they show, and the headings.
-func (v *view) accessRuns(out []platform.AccessTextRun) []platform.AccessTextRun {
-	for start, p := range v.shown.Paragraphs() {
-		font := v.paraFont(p.Style)
-		at := start
-		for _, r := range p.Runs {
-			n := utf8.RuneCountInString(r.Text)
-			s := v.look.span(r.Text, r.Attributes, p.Style)
-			run := platform.AccessTextRun{Start: at, End: at + n, Family: s.Font, Size: s.Size, Weight: s.Weight,
-				Italic: s.Italic, Underline: s.Underline, Strikethrough: s.Strikethrough, Link: r.Attributes.Link, Heading: p.Style.Heading}
-			if run.Family == "" && font.Family != v.base.Family {
-				run.Family = font.Family
+// accessWindow describes a bounded window around the paragraphs in view
+// and the caret, keeping its selection and formats in window-local runes.
+func (v *view) accessWindow(n *platform.AccessNode) {
+	selStart, selEnd := v.selection()
+	total := v.shown.Len()
+	paraCount := v.shown.ParagraphCount()
+	caretPara := v.shown.paraAt(v.caret)
+	from, to := v.first, v.last
+	if from > to || from < 0 || to >= paraCount {
+		from, to = caretPara, caretPara
+	}
+	caretInView := caretPara >= from && caretPara <= to
+	var start, end int
+	switch {
+	case caretInView && v.para(caretPara).n > accessParaRunes:
+		start, end = v.accessParaWindow(caretPara, v.caret)
+	case !caretInView && v.para(from).n > accessParaRunes:
+		start, end = v.accessParaWindow(from, v.shown.paraStart(from))
+	default:
+		for step := 0; step < accessWindowParas && from > 0 && v.para(from-1).n <= accessParaRunes; step++ {
+			from--
+		}
+		for step := 0; step < accessWindowParas && to+1 < paraCount && v.para(to+1).n <= accessParaRunes; step++ {
+			to++
+		}
+		start = v.shown.paraStart(from)
+		end = min(total, v.shown.paraStart(to)+v.para(to).n)
+		if end-start > accessWindowRunes {
+			if caretInView && v.caret >= start+accessWindowRunes {
+				start = min(v.shown.paraStart(caretPara), max(start, v.caret-accessWindowRunes/2))
 			}
-			if run.Size == 0 && font.Size != v.base.Size {
-				run.Size = font.Size
-			}
-			if run.Weight == 0 && font.Weight > 0 {
-				run.Weight = font.Weight
-			}
-			if s.Color.A > 0 {
-				run.Color = [4]uint8{s.Color.R, s.Color.G, s.Color.B, s.Color.A}
-			}
-			if s.Background.A > 0 {
-				run.Background = [4]uint8{s.Background.R, s.Background.G, s.Background.B, s.Background.A}
-			}
-			if run != (platform.AccessTextRun{Start: run.Start, End: run.End}) {
-				// Neighbors alike are one run, or screen readers announce a
-				// change of format that is not.
-				if k := len(out) - 1; k >= 0 && out[k].End == run.Start && sameFormat(out[k], run) {
-					out[k].End = run.End
-				} else {
-					out = append(out, run)
-				}
-			}
-			at += n
+			end = min(end, start+accessWindowRunes)
 		}
 	}
+	if end <= start && total > 0 {
+		end = min(total, start+1)
+	}
+	startByte := rope.ByteOfRune(v.shown.text, start)
+	endByte := rope.ByteAfterRunes(v.shown.text, startByte, end-start)
+	n.Value = rope.TextOf(v.shown.text).Slice(startByte, endByte)
+	windowLen := end - start
+	n.SelStart = max(0, min(selStart-start, windowLen))
+	n.SelEnd = max(0, min(selEnd-start, windowLen))
+	n.TextRuns = v.accessRuns(n.TextRuns[:0], start, end)
+}
+
+// accessParaWindow returns a bounded rune range inside paragraph p
+// centered on center.
+func (v *view) accessParaWindow(p, center int) (start, end int) {
+	pStart := v.shown.paraStart(p)
+	pEnd := pStart + v.para(p).n
+	start = max(pStart, center-accessParaRunes/2)
+	end = min(pEnd, start+accessParaRunes)
+	if end-start < accessParaRunes {
+		start = max(pStart, end-accessParaRunes)
+	}
+	return start, end
+}
+
+// accessRuns appends the formatted runs in [from, to), as screen readers
+// read them: the attributes as they show and the headings, with Start
+// and End relative to from.
+func (v *view) accessRuns(out []platform.AccessTextRun, from, to int) []platform.AccessTextRun {
+	if from < 0 || to > v.shown.Len() || from >= to {
+		return out[:0]
+	}
+	pFrom := v.shown.paraAt(from)
+	pTo := v.shown.paraAt(to - 1)
+	tx := rope.TextOf(v.shown.text)
+	pStart := v.shown.paraStart(pFrom)
+	cur := rope.ByteOfRune(v.shown.text, from)
+	seqEach(v.shown.seq(), pFrom, func(pIdx int, para *richPara) bool {
+		segFrom := max(from, pStart)
+		segTo := min(to, pStart+para.n)
+		if segFrom < segTo {
+			font := v.paraFont(para.style)
+			at := pStart
+			for _, r := range para.runs {
+				if at+r.n <= segFrom {
+					at += r.n
+					continue
+				}
+				a, z := max(at, segFrom), min(at+r.n, segTo)
+				bz := rope.ByteAfterRunes(v.shown.text, cur, z-a)
+				text := tx.Slice(cur, bz)
+				cur = bz
+				s := v.look.span(text, r.a, para.style)
+				run := platform.AccessTextRun{
+					Start: a - from, End: z - from,
+					Family: s.Font, Size: s.Size, Weight: s.Weight,
+					Italic: s.Italic, Underline: s.Underline, Strikethrough: s.Strikethrough,
+					Link: r.a.Link, Heading: para.style.Heading,
+				}
+				if run.Family == "" && font.Family != v.base.Family {
+					run.Family = font.Family
+				}
+				if run.Size == 0 && font.Size != v.base.Size {
+					run.Size = font.Size
+				}
+				if run.Weight == 0 && font.Weight > 0 {
+					run.Weight = font.Weight
+				}
+				if s.Color.A > 0 {
+					run.Color = [4]uint8{s.Color.R, s.Color.G, s.Color.B, s.Color.A}
+				}
+				if s.Background.A > 0 {
+					run.Background = [4]uint8{s.Background.R, s.Background.G, s.Background.B, s.Background.A}
+				}
+				if run != (platform.AccessTextRun{Start: run.Start, End: run.End}) {
+					// Neighbors alike are one run, or screen readers announce a
+					// change of format that is not.
+					if k := len(out) - 1; k >= 0 && out[k].End == run.Start && sameFormat(out[k], run) {
+						out[k].End = run.End
+					} else {
+						out = append(out, run)
+					}
+				}
+				at += r.n
+				if at >= segTo {
+					break
+				}
+			}
+		}
+		if pIdx == pTo {
+			return false
+		}
+		cur++
+		pStart += para.n + 1
+		return true
+	})
 	return out
 }
 
