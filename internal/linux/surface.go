@@ -1,4 +1,4 @@
-//go:build linux && (amd64 || arm64)
+//go:build linux && !android && (amd64 || arm64)
 
 package linux
 
@@ -84,13 +84,13 @@ var (
 	gdkFrameClockCurrentTimings func(clock ptr) ptr
 	gdkFrameTimingsRefresh      func(t ptr) int64
 
-	cbSurfaceDraw, cbSurfaceSize, cbSurfaceRealize, cbSurfaceButton ptr
-	cbSurfaceMotion, cbSurfaceLeave, cbSurfaceScroll, cbSurfaceKey  ptr
-	cbSurfaceFocusIn, cbSurfaceFocusOut, cbSurfaceScale, cbIMCommit ptr
-	cbIMPreedit, cbIMPreeditEnd, cbSurfaceRender, cbAreaContext     ptr
-	cbSurfaceUnrealize, cbSurfaceTick, cbSurfaceGesture             ptr
-	cbRenderTick, cbDrawHidden, cbWindowGLDamage                    ptr
-	surfaceCursors                                                  = map[platform.Cursor]ptr{}
+	cbSurfaceDraw, cbSurfaceSize, cbSurfaceRealize, cbSurfaceButton                ptr
+	cbSurfaceEnter, cbSurfaceMotion, cbSurfaceLeave, cbSurfaceScroll, cbSurfaceKey ptr
+	cbSurfaceFocusIn, cbSurfaceFocusOut, cbSurfaceScale, cbIMCommit                ptr
+	cbIMPreedit, cbIMPreeditEnd, cbSurfaceRender, cbAreaContext                    ptr
+	cbSurfaceUnrealize, cbSurfaceTick, cbSurfaceGesture                            ptr
+	cbRenderTick, cbDrawHidden, cbWindowGLDamage                                   ptr
+	surfaceCursors                                                                 = map[platform.Cursor]ptr{}
 )
 
 func loadSurface() {
@@ -188,7 +188,7 @@ type surface struct {
 	pinch float64
 	// touch follows the fingers on the area; touched tells that GDK
 	// gave it touches, which the mouse GTK made of them must not repeat.
-	touch   touchGesture
+	touch   platform.TouchGesture
 	touched bool
 	// points numbers the fingers, for the views that follow each.
 	points touchPoints
@@ -331,6 +331,7 @@ func (s *surface) newArea(gl bool) {
 	connect(s.area, "button-press-event", cbSurfaceButton, data)
 	connect(s.area, "button-release-event", cbSurfaceButton, data)
 	connect(s.area, "motion-notify-event", cbSurfaceMotion, data)
+	connect(s.area, "enter-notify-event", cbSurfaceEnter, data)
 	connect(s.area, "leave-notify-event", cbSurfaceLeave, data)
 	connect(s.area, "scroll-event", cbSurfaceScroll, data)
 	connect(s.area, "event", cbSurfaceGesture, data)
@@ -863,13 +864,13 @@ func (s *surface) touchEvent(typ int32, event ptr) {
 		if field[int32](event, 64) != 0 {
 			// The first finger of new touches: no other is down, whatever
 			// ended unseen, as under a grab.
-			s.touch.fingers = s.touch.fingers[:0]
+			s.touch.Reset()
 		}
-		evs = s.touch.begin(seq, x, y, t)
+		evs = s.touch.Begin(seq, x, y, t)
 	case 38:
-		evs = s.touch.move(seq, x, y)
+		evs = s.touch.Move(seq, x, y)
 	default:
-		evs = s.touch.end(seq, x, y, t, typ == 40)
+		evs = s.touch.End(seq, x, y, t, typ == 40)
 	}
 	mods := gdkMods(field[uint32](event, 48))
 	pressure := eventPressure(event)
@@ -882,7 +883,7 @@ func (s *surface) touchEvent(typ int32, event ptr) {
 			}
 			// Taps land further apart than clicks.
 			dc := doubleClick()
-			dc.DX, dc.DY = max(dc.DX, touchSlop), max(dc.DY, touchSlop)
+			dc.DX, dc.DY = max(dc.DX, platform.TouchSlop), max(dc.DY, platform.TouchSlop)
 			ev.Clicks = s.clicks.Press(ev.Button, ev.X, ev.Y, t, dc)
 			// A menu the tap opens shows for it.
 			if s.w.press.event != 0 {
@@ -1330,6 +1331,13 @@ func initSurfaceCallbacks() {
 		}
 		return false
 	})
+	// GdkEventCrossing: x 40, y 48, mode 72, state 84 (64-bit GTK).
+	cbSurfaceEnter = purego.NewCallback(func(widget, event, data ptr) bool {
+		if s := b().surfaceOf(data); s != nil && field[int32](event, 72) == 0 {
+			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: field[float64](event, 40), Y: field[float64](event, 48), Mods: gdkMods(field[uint32](event, 84))})
+		}
+		return false
+	})
 	// GdkEventCrossing: mode 72; only normal crossings leave.
 	cbSurfaceLeave = purego.NewCallback(func(widget, event, data ptr) bool {
 		if s := b().surfaceOf(data); s != nil && field[int32](event, 72) == 0 {
@@ -1364,6 +1372,10 @@ func initSurfaceCallbacks() {
 			return false
 		}
 		if typ != 42 {
+			if typ == 37 {
+				// A touch gives the keyboard as a press does.
+				s.w.layerPressed()
+			}
 			// Taken here, the touch reaches no touch-event handler: GTK's
 			// own makes the first finger the mouse.
 			s.touchEvent(typ, event)

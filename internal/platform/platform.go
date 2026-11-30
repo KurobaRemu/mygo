@@ -20,10 +20,25 @@ import (
 // It is errors.ErrUnsupported too (errors.Is), which apps check.
 var ErrUnsupported error = unsupportedError{}
 
+// Unsupported returns ErrUnsupported in a backend's own words, a browser's
+// or a phone's: Error reports message, and errors.Is matches it as
+// ErrUnsupported and errors.ErrUnsupported.
+func Unsupported(message string) error { return unsupportedMessage(message) }
+
 type unsupportedError struct{}
 
 func (unsupportedError) Error() string        { return "not supported on this platform" }
 func (unsupportedError) Is(target error) bool { return target == errors.ErrUnsupported }
+
+type unsupportedMessage string
+
+func (e unsupportedMessage) Error() string { return string(e) }
+func (unsupportedMessage) Unwrap() error   { return ErrUnsupported }
+
+// ErrNavigated is what CallAsyncFunction fails with when the document the
+// body ran in went away before it answered, and what Page.Eval returns
+// then.
+var ErrNavigated = errors.New("mygo: the page navigated away before it answered")
 
 // ErrNotificationsDenied is what ShowNotification fails with when the user
 // does not allow the app to show notifications.
@@ -157,6 +172,24 @@ type InputRegionWindow interface {
 	SetInputRegion(region []Rect)
 }
 
+// ThumbButton is a button of a thumbnail toolbar (ThumbBarWindow): the core
+// resolves the buttons of the public SetThumbBar into these, in the order
+// the shell reports a click by (the button's index). Icon is always the
+// button's PNG; the backend compares it with the one it has.
+type ThumbButton struct {
+	Icon     []byte
+	ToolTip  string
+	Disabled bool
+	Hidden   bool
+}
+
+// ThumbBarWindow is a window with a thumbnail toolbar, the row of small
+// buttons Windows shows under a taskbar button's live preview
+// (SetThumbBar). Apart from Window, so that only apps setting one link it.
+type ThumbBarWindow interface {
+	SetThumbBar(buttons []ThumbButton) error
+}
+
 // WindowStateBackend restores windows at their pixels (Windows):
 // RestoreWindowState sets opts.StateBounds and returns true when pixels,
 // zero for none, would show on a connected display. Otherwise the core
@@ -201,9 +234,12 @@ type AppOptions struct {
 	// may draw with its DMA-BUF renderer. Only meaningful on Linux.
 	DMABUFRenderer string
 	// Background starts the app without bringing it to the front, as
-	// `mygo dev -background` asks. Only meaningful on macOS, where an
-	// executable that is no bundle is brought there as it starts; the
-	// core shows the windows without the focus everywhere.
+	// `mygo dev -background` asks: on macOS, where an executable that is
+	// no bundle is brought there as it starts, it does not activate, and
+	// on macOS and Windows ShowInactive orders a window in behind the
+	// active app's windows, rather than over them, while another app is
+	// the active one. The core shows the windows without the focus
+	// everywhere.
 	Background bool
 }
 
@@ -246,6 +282,9 @@ type AppHandler interface {
 	// MediaCommand reports a media key or a remote command for what
 	// NowPlaying shows; position is where MediaSeek asks to go.
 	MediaCommand(cmd MediaCommand, position time.Duration)
+	// MemoryWarning reports that the system is short of memory, on the
+	// systems that say: phones end apps that keep too much.
+	MemoryWarning()
 }
 
 // AppController exposes application level native features.
@@ -423,6 +462,9 @@ type WindowOptions struct {
 	HasShadow      bool
 	Frameless      bool
 	Transparent    bool
+	// ConsumeActivationClick withholds the activation press from a
+	// window's content (macOS, Windows). Other platforms ignore it.
+	ConsumeActivationClick bool
 	// BackgroundColor is painted before the page renders; nil keeps the
 	// platform default.
 	BackgroundColor *Color
@@ -444,7 +486,8 @@ type WindowOptions struct {
 	VibrancyTint *Color
 	// CornerRadius rounds a frameless window's corners, in DIPs: its
 	// content and material are cut to them (macOS), or the system rounds
-	// it with its own corners (Windows 11).
+	// it with its own corners (Windows 11). On macOS a titled window's
+	// corners are drawn by the system at it.
 	CornerRadius int
 	Opacity      float64
 	Parent       Window
@@ -495,6 +538,11 @@ type WindowOptions struct {
 	// PinchZoom lets a pinch magnify the page; the backends turn it off
 	// where their webview has it on by default (mygo.PageOptions.PinchZoom).
 	PinchZoom bool
+	// ZoomControl lets the user zoom the page with the wheel and the
+	// browser's zoom keys, where the webview has them (Windows,
+	// mygo.PageOptions.ZoomControl); the backend reports the zoom
+	// through WindowHandler.ZoomChanged.
+	ZoomControl bool
 	// DataStore is the website data store of the page, one of
 	// AppController.NewDataStore; nil is the default store. A window
 	// opened by window.open has its opener's.
@@ -510,6 +558,8 @@ type WindowOptions struct {
 	// itself fills, instead of a webview: Window.Surface returns it, the
 	// webview methods do nothing and the webview options are ignored.
 	Surface bool
+	// OwnScene opens the window as a window of the system's own, on iPad.
+	OwnScene bool
 }
 
 // DataStoreOptions describe a website data store (AppController.NewDataStore).
@@ -711,7 +761,9 @@ type Page interface {
 	// CallAsyncFunction runs body as the body of an async function in the
 	// main frame, awaits it and reports the returned value, which the
 	// caller arranges to be a string. err is non-nil when the body fails to
-	// compile or the evaluation fails natively. Page CSP does not apply.
+	// compile or the evaluation fails natively, and is ErrNavigated when
+	// the webview tells that the document it ran in went away. Page CSP
+	// does not apply.
 	CallAsyncFunction(body string, cb func(result string, err error))
 	SetZoom(factor float64)
 	Zoom() float64
@@ -958,6 +1010,10 @@ type WindowHandler interface {
 	RenderProcessGone(reason string)
 	// AudibleChanged is called when Page.IsAudible changes.
 	AudibleChanged(audible bool)
+	// ZoomChanged is called when the page's zoom changed from Window.Zoom
+	// without the core's SetZoom, as when the user zooms it
+	// (mygo.PageOptions.ZoomControl).
+	ZoomChanged()
 	// CaptureStateChanged is called when Page.CaptureState of kind may
 	// have changed, with its state.
 	CaptureStateChanged(kind CaptureKind, state CaptureState)
@@ -1001,7 +1057,10 @@ type WindowHandler interface {
 	// takes the files where they are, for KeyPressed whether it took
 	// the key itself, which the system then leaves alone (Windows opens no
 	// menu for Alt and the key), for TextComposition whether it took the
-	// composition, which the input method gives up otherwise (macOS), and
+	// composition, which the input method gives up otherwise (macOS), for
+	// PointerScroll whether the content scrolled or a handler took it
+	// (with Swipe, whether a handler took it or the content scrolled
+	// sideways), and
 	// for SurfaceCommandEnabled whether the command would act; it returns
 	// false for other events.
 	SurfaceEvent(ev SurfaceEvent) bool
@@ -1048,11 +1107,35 @@ type SchemeRequest struct {
 	// not import net/http, which builds for browsers leave out: values of
 	// either type assign to the other.
 	Header map[string][]string
-	// Body is nil for requests without a body.
+	// Body is nil for requests without a body. Backends, which hold the
+	// whole body, pass it as BytesBody, whose length becomes the
+	// request's ContentLength.
 	Body io.ReadCloser
 	// Responder methods must be called on the main thread, Respond first.
 	Responder SchemeResponder
 }
+
+// BytesBody is a SchemeRequest's body held in memory. Its Len tells the
+// request's ContentLength, which io.NopCloser would hide: handlers that
+// trust it, as httputil.ReverseProxy, would drop the body. It has only
+// Read, Len and Close, which every app keeps (a bytes.Reader's other
+// methods would grow apps by 8 KB).
+func BytesBody(b []byte) io.ReadCloser { return &bytesBody{b} }
+
+type bytesBody struct{ b []byte }
+
+func (r *bytesBody) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b)
+	r.b = r.b[n:]
+	return n, nil
+}
+
+func (r *bytesBody) Len() int { return len(r.b) }
+
+func (*bytesBody) Close() error { return nil }
 
 // SchemeResponder delivers a custom protocol response to the webview.
 type SchemeResponder interface {
@@ -1333,7 +1416,8 @@ type Preferences struct {
 	// has none.
 	Accent Color
 	// ReduceMotion asks for less motion: macOS's Reduce Motion, Windows's
-	// animation effects and GNOME's animations turned off.
+	// animation effects, GNOME's animations turned off and KDE's Instant
+	// animation speed.
 	ReduceMotion bool
 	// ReduceTransparency asks for opaque surfaces in place of translucent
 	// ones: macOS's Reduce Transparency, Windows's transparency effects
@@ -1396,8 +1480,9 @@ type Power interface {
 	// sleeping while idle until release is called.
 	KeepAwake(display bool, reason string) (release func())
 	// KeepRunning keeps the system from slowing the app down while none
-	// of its windows shows, as macOS's App Nap does, until release is
-	// called; it leaves the system free to sleep when idle.
+	// of its windows shows, as macOS's App Nap and Windows' power
+	// throttling do, until release is called; it leaves the system free
+	// to sleep when idle.
 	KeepRunning(reason string) (release func())
 	OnBattery() bool
 	IdleTime() time.Duration
@@ -1532,4 +1617,133 @@ type Notification struct {
 type NotificationSender struct {
 	ID, Name string
 	Avatar   []byte
+}
+
+// DeviceBackend is a Backend of a device held in the hand: phones and
+// tablets. Backends of desktops have none, and the core's modules do
+// nothing or report that they cannot.
+type DeviceBackend interface {
+	// Haptic plays a haptic: "selection", "light", "medium", "heavy",
+	// "success", "warning" or "error".
+	Haptic(kind string)
+	// SetSystemBars sets the color of the icons of the system's bars,
+	// "auto", "light" or "dark", and whether the bars hide.
+	SetSystemBars(style string, hidden bool)
+	// SetOrientations limits the orientations the screen may take: a mask
+	// of Orientation values, 0 for any.
+	SetOrientations(mask uint32)
+	// Share shows the system's share sheet; done is called once it is
+	// shown, or with why it could not be.
+	Share(s ShareRequest, done func(error))
+	// SaveFile has the user choose where to keep a copy of the file at path.
+	SaveFile(path, name string, done func(saved string, err error))
+	// Battery tells the state of the battery.
+	Battery() BatteryStatus
+	// SetBarItems sets the buttons at the end of w's navigation bar.
+	SetBarItems(w Window, items []BarItem)
+}
+
+// PluginBackend is a Backend whose host runs plugins' native code: the Swift
+// and Kotlin that plugins bring (mygo-plugin.json), which it reaches by name.
+type PluginBackend interface {
+	// PluginCall calls a method of a plugin's native code, with JSON, and
+	// done with its JSON answer, or an error (a PluginError, with its code).
+	PluginCall(plugin, method string, args []byte, done func(result []byte, err error))
+	// OnPluginEvent sets who hears the events of plugins' native code.
+	OnPluginEvent(fn func(plugin, name string, data []byte))
+}
+
+// PluginError is an error of a plugin's native code.
+type PluginError struct{ Code, Message string }
+
+func (e *PluginError) Error() string {
+	if e.Code == "" {
+		return e.Message
+	}
+	return e.Code + ": " + e.Message
+}
+
+// Orientations of the screen, for DeviceBackend.SetOrientations.
+const (
+	OrientationPortrait uint32 = 1 << iota
+	OrientationPortraitUpsideDown
+	OrientationLandscapeLeft
+	OrientationLandscapeRight
+)
+
+// ShareRequest is what a share sheet shares. X and Y are where in the window
+// in front it comes from, which an iPad's sheet points at.
+type ShareRequest struct {
+	Text, URL string
+	Paths     []string
+	X, Y      float64
+}
+
+// BatteryStatus is the state of a device's battery. Level is from 0 to 1,
+// negative where it is not known.
+type BatteryStatus struct {
+	Level    float64
+	Charging bool
+	LowPower bool
+}
+
+// BarItem is a button of a window's navigation bar.
+type BarItem struct {
+	Title, Symbol string
+	// Icon is a PNG drawn as a template (Tab.Icon).
+	Icon    []byte
+	OnClick func()
+}
+
+// NavigationBackend is a Backend with the navigation of phones: a bar of
+// tabs, each showing a window, and stacks of windows pushed over others,
+// both the system's own (UIKit's tab bar and navigation controllers,
+// Android's bottom navigation and toolbars). Backends of desktops have
+// none: the core shows the windows as windows.
+type NavigationBackend interface {
+	// NewTabs shows a bar of tabs at the bottom of the screen, tab i
+	// showing tabs[i].Window, over the windows shown before.
+	NewTabs(tabs []Tab, h TabsHandler) (TabBar, error)
+	// PushWindow shows child over parent in parent's stack, with a bar
+	// at the top holding child's title and a back button, which pops it.
+	PushWindow(parent, child Window, animated bool)
+	// PopWindow takes w out of its stack, back to the window under it.
+	PopWindow(w Window, animated bool)
+}
+
+// Tab is a tab of a TabBar.
+type Tab struct {
+	Title string
+	// Symbol names an SF Symbol, which iOS draws; Icon is a PNG drawn as
+	// a template (its alpha, in the bar's colors), which Android draws,
+	// and iOS without a Symbol.
+	Symbol string
+	Icon   []byte
+	Window Window
+}
+
+// TabBar is a bar of tabs of a NavigationBackend.
+type TabBar interface {
+	Select(i int)
+	SetBadge(i int, badge string)
+	SetTitle(i int, title string)
+	Close()
+}
+
+// TabsHandler hears of a TabBar, on the main thread.
+type TabsHandler interface {
+	// TabSelected reports that the user chose tab i.
+	TabSelected(i int)
+}
+
+// NavigationHandler is a WindowHandler told that the user popped its
+// window off its stack (the back button, a swipe, Android's back).
+type NavigationHandler interface {
+	Popped()
+}
+
+// ThumbBarHandler is a WindowHandler told that the user clicked a button
+// of its window's thumbnail toolbar, by its ID (Windows).
+type ThumbBarHandler interface {
+	ThumbButtonClicked(id int)
 }

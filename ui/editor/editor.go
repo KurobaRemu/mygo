@@ -36,6 +36,7 @@ type options struct {
 	wrapGuides    []int
 	indentGuides  bool
 	scrollPastEnd bool
+	scrollMargin  int
 	autoClose     bool
 	folding       bool
 	activeLine    bool
@@ -109,6 +110,19 @@ func (s *sharedScroll) set(y float64) {
 	}
 }
 
+// scroll scrolls to y as the user asks, dropping every side's pending
+// reveal when it moves, as setScroll does. The frame calls set alone,
+// between the reveals it does.
+func (s *sharedScroll) scroll(y float64) {
+	before := s.y
+	s.set(y)
+	if s.y != before {
+		for _, side := range s.eds {
+			side.reveal = revealNone
+		}
+	}
+}
+
 // decor shows a diff in an editor: the colors of lines and their
 // gutters, the words changed, the numbers of lines, and blocks.
 type decor interface {
@@ -156,16 +170,35 @@ type editor struct {
 	// selUndo and selRedo are the selections Undo Selection takes back.
 	selUndo, selRedo [][]sel
 	folds            []fold
-	marked           []ui.TextInputRange // the composition, in bytes per selection
-	markedActive     bool
-	autoclosed       []autoclose
+	// foldSnapshot and foldHidden cache merged fold spans by value, so
+	// every mutation path, including an edit in place, is observed.
+	foldSnapshot []fold
+	foldHidden   []lineSpan
+	// hiddenScratch is separate: hiddenLines appends replacement and
+	// diff spans and merges them in place, without changing foldHidden.
+	hiddenScratch []lineSpan
+	marked        []ui.TextInputRange // the composition, in bytes per selection
+	markedActive  bool
+	autoclosed    []autoclose
 
-	scrollY    float64
-	scrollX    float32
+	scrollY float64
+	scrollX float32
+	// paintedW is how wide the content was as the last frame painted it
+	// (contentWidth).
+	paintedW   float32
 	anchorLine int
 	anchorOff  float64
+	// anchorRows keeps visible text fixed when a partly visible app block
+	// above it changes height. Otherwise the anchor is the line's top.
+	anchorRows bool
 	reveal     reveal
-	r          ui.Rect // the element's box of the last frame, in the window
+	// revealAt is the offset of the text to bring into view, -1 for none:
+	// a find bar's match or a go to line, in a viewer as high as its
+	// lines, which has no scroll of its own. revealed is the offset asked
+	// for last, so that the same one is not asked again: the user may
+	// scroll away from it.
+	revealAt, revealed int
+	r                  ui.Rect // the element's box of the last frame, in the window
 	// laidW is the width the editor was laid out at last, which an editor
 	// as high as its content lays out at again as it builds: the element's,
 	// or the half of a split diff's its row's Draw gives it while the
@@ -201,6 +234,10 @@ type editor struct {
 	pointer      ui.Point
 	pointerIn    bool
 	hoverLine    int
+	// blinkAgain starts the caret's blink at the next frame, shown first,
+	// after the carets moved: the app may move them between frames, long
+	// after the last frame's time.
+	blinkAgain bool
 	// region is the part of the editor under the pointer, which its
 	// cursor and the scroll bars' highlight show.
 	region region
@@ -227,16 +264,19 @@ type editor struct {
 	complete completions
 	snippet  *snippetSession
 	hover    hover
+	popup    popup
 	diags    []Diagnostic
 	gitDiff  *gitDiff
 	brackets bracketCache
 
-	// placed are the elements of replacements the last build placed, at
-	// the scroll of placedScroll, which a frame painting them elsewhere
-	// builds again (replacementsMoved); placeScratch is where they are
-	// found anew.
+	// placed are the elements of replacements and blocks the last build
+	// placed, at the scroll of placedScroll, which a frame painting them
+	// elsewhere builds again (elementsMoved); placeScratch is where
+	// they are found anew.
 	placed, placeScratch []placed
 	placedScroll         [2]float64
+	// built are the elements of blocks the last build made.
+	built []builtBlock
 }
 
 // lastClip is what an editor last copied, which pasting its text in any
@@ -273,6 +313,9 @@ type gesture struct {
 	add      bool // added to the selections, which keep the others
 	others   []sel
 	colStart ui.Point
+	// drag, set by startDrag, takes the drag's points in place of the
+	// text's selection.
+	drag func(cx float32, cy float64)
 }
 
 // init sets up the editor for a frame.
@@ -301,8 +344,10 @@ func (ed *editor) init(buf *Buffer, o options, t *ui.Theme) {
 		ed.sels = []sel{{goal: -1, id: 0}}
 		ed.nextID = 1
 		ed.blinkStart = ed.frameNow
-		ed.hover.asked = -1
+		ed.hover.asked, ed.hover.restOff = -1, -1
 		ed.hoverLine = -1
+		// No text has come into view yet: -1, not the text's start.
+		ed.revealAt, ed.revealed = -1, -1
 	}
 	if ed.view.lineHeight == 0 {
 		ed.view.setStyle(o.font, o.lineHeight, 1, ed.tabSize())
@@ -366,6 +411,14 @@ func (ed *editor) sync() {
 					sels[i] = mapSel(sels[i], cs)
 				}
 			}
+		}
+		// What Select Smaller takes back, and what a drag goes on from.
+		for i := range ed.larged {
+			ed.larged[i] = mapSel(ed.larged[i], cs)
+		}
+		ed.gesture.origin = mapSel(ed.gesture.origin, cs)
+		for i := range ed.gesture.others {
+			ed.gesture.others[i] = mapSel(ed.gesture.others[i], cs)
 		}
 		for i := range ed.find.scope {
 			ed.find.scope[i] = mapSel(ed.find.scope[i], cs)
@@ -435,13 +488,18 @@ func (ed *editor) resetForBuffer() {
 	ed.view.repls, ed.view.replCross = nil, nil
 	ed.view.lineStyles, ed.view.stylesDirty = nil, true
 	ed.view.replsChanged()
+	ed.view.blocks, ed.view.blocksStale = nil, true
 	ed.complete.close()
 	ed.hover.close()
 	ed.find.scope, ed.find.stale, ed.find.lowerVer, ed.find.lower = nil, true, 0, ""
+	// The text of the old buffer is gone: none of it has come into view.
+	ed.revealed, ed.revealAt = -1, -1
 	ed.goTo.open = false
 	ed.gesture.active = false
 	ed.brackets = bracketCache{}
 	ed.scrollY, ed.scrollX, ed.anchorLine, ed.anchorOff = 0, 0, 0, 0
+	ed.anchorRows = false
+	ed.paintedW = 0
 }
 
 // setSels sets the selections, noting the old ones for Undo Selection.
@@ -461,7 +519,7 @@ func (ed *editor) setSels(sels []sel, reveal reveal) {
 	if reveal != revealNone {
 		ed.reveal = max(ed.reveal, reveal)
 	}
-	ed.blinkStart = ed.frameNow
+	ed.blinkAgain = true
 	ed.autoclosed = ed.autoclosed[:0]
 	// What select next, add cursor and select larger go on from.
 	ed.wholeWord = false
@@ -477,9 +535,14 @@ func (ed *editor) newSel(anchor, head int) sel {
 	return sel{anchor: anchor, head: head, goal: -1, id: ed.nextID}
 }
 
-// hiddenSpans returns the lines folds hide, merged.
+// hiddenSpans returns the lines folds hide, merged. The result is a
+// read-only cache, valid until the folds change.
 func (ed *editor) hiddenSpans() []lineSpan {
-	var spans []lineSpan
+	if slices.Equal(ed.folds, ed.foldSnapshot) {
+		return ed.foldHidden
+	}
+	ed.foldSnapshot = append(ed.foldSnapshot[:0], ed.folds...)
+	spans := ed.foldHidden[:0]
 	for _, f := range ed.folds {
 		if f.end > f.start {
 			spans = append(spans, lineSpan{f.start + 1, f.end})
@@ -494,19 +557,21 @@ func (ed *editor) hiddenSpans() []lineSpan {
 		}
 		out = append(out, s)
 	}
+	ed.foldHidden = out
 	return out
 }
 
 // hiddenLines returns every line that shows no rows: those folds hide,
 // those a diff collapses and those replacements hide, merged.
 func (ed *editor) hiddenLines() []lineSpan {
-	hidden := ed.hiddenSpans()
+	hidden := append(ed.hiddenScratch[:0], ed.hiddenSpans()...)
 	if ds, ok := ed.o.decor.(*diffSide); ok {
 		hidden = mergeSpans(append(hidden, ds.hidden()...))
 	}
 	if r := ed.view.replacedLines(); len(r) > 0 {
 		hidden = mergeSpans(append(hidden, r...))
 	}
+	ed.hiddenScratch = hidden
 	return hidden
 }
 
@@ -519,6 +584,9 @@ func (ed *editor) caretRect(off int) (ui.Rect, bool) {
 	v := &ed.view
 	line := v.text.LineOf(off)
 	if v.heights.isHidden(line) {
+		if r, ok := ed.standIn(line); ok && off == r.Start {
+			return ed.standInCaretRect(r), true
+		}
 		return ui.Rect{}, false
 	}
 	l := v.line(line)
@@ -539,6 +607,9 @@ func (ed *editor) offsetAt(x float32, y float64) int {
 	line := v.heights.lineAt(y)
 	g := v.heights.geometry(line)
 	if g.hidden {
+		if r, ok := ed.standIn(line); ok {
+			return r.Start
+		}
 		return v.text.LineEnd(line)
 	}
 	l := v.line(line)
@@ -601,6 +672,15 @@ func (ed *editor) overTrailingInlay(x float32, y float64) bool {
 func (ed *editor) verticalMove(off int, goal float32, rows int) (int, float32) {
 	v := &ed.view
 	line := v.text.LineOf(off)
+	// From a block standing in for lines, as from the last of them going
+	// down, and the first going up.
+	if r, ok := ed.standIn(line); ok {
+		line = v.text.LineOf(r.Start)
+		if rows > 0 {
+			line = v.text.LineOf(r.End) - 1
+		}
+		off = v.text.LineStart(line)
+	}
 	l := v.line(line)
 	d := l.toDisp(off-l.start, true)
 	ri := l.rowOf(d, false)
@@ -615,6 +695,14 @@ func (ed *editor) verticalMove(off int, goal float32, rows int) (int, float32) {
 			} else {
 				next := line + 1
 				for next < n && v.heights.isHidden(next) {
+					if r, ok := ed.standIn(next); ok {
+						// A block standing in for lines is a row to move by.
+						if rows--; rows == 0 {
+							return r.Start, goal
+						}
+						next = v.text.LineOf(r.End)
+						continue
+					}
 					next++
 				}
 				if next >= n {
@@ -628,11 +716,22 @@ func (ed *editor) verticalMove(off int, goal float32, rows int) (int, float32) {
 				ri--
 			} else {
 				prev := line - 1
+				first := v.text.LineStart(line)
 				for prev >= 0 && v.heights.isHidden(prev) {
+					if r, ok := ed.standIn(prev); ok {
+						first = r.Start
+						if rows++; rows == 0 {
+							return r.Start, goal
+						}
+						prev = v.text.LineOf(r.Start) - 1
+						continue
+					}
 					prev--
 				}
 				if prev < 0 {
-					return 0, goal
+					// Clamp to the first shown row or stand-in, not a
+					// hidden prefix, including one ending within a line.
+					return ed.overReplacements(0, first), goal
 				}
 				line, l = prev, v.line(prev)
 				ri = len(l.rows) - 1
@@ -653,12 +752,37 @@ func (ed *editor) scrollMax() float64 {
 	return max(0, total-float64(ed.viewH))
 }
 
-// setScroll scrolls to y, keeping the place by its line.
+// setScroll scrolls to y, keeping the place by its line. A scroll that
+// moves drops a pending reveal: the newer scroll stands. One that does
+// not, as the wheel's at either end, leaves it.
 func (ed *editor) setScroll(y float64) {
 	y = max(0, min(y, ed.scrollMax()))
+	if y != ed.scrollY {
+		ed.reveal = revealNone
+	}
 	ed.scrollY = y
-	ed.anchorLine = ed.view.heights.lineAt(y)
-	ed.anchorOff = y - ed.view.heights.top(ed.anchorLine)
+	h := &ed.view.heights
+	ed.anchorLine, ed.anchorRows = h.lineAt(y), false
+	// Inside an app block, anchor the text after it when that text is
+	// visible. An offset within the block cannot keep that text fixed
+	// when measurement changes the block's height.
+	if b, _, ok := ed.blockAt(y); ok && b.kind == blockApp {
+		line := ed.anchorLine
+		if b.below || h.isHidden(line) {
+			line++
+		}
+		for line < h.n && h.isHidden(line) {
+			line++
+		}
+		if line < h.n {
+			top := ed.rowTop(line)
+			if top >= y && top < y+float64(ed.viewH) {
+				ed.anchorLine, ed.anchorRows, ed.anchorOff = line, true, y-top
+				return
+			}
+		}
+	}
+	ed.anchorOff = y - h.top(ed.anchorLine)
 }
 
 // restoreScroll puts the scroll back where its line is, as the heights
@@ -666,7 +790,11 @@ func (ed *editor) setScroll(y float64) {
 func (ed *editor) restoreScroll() {
 	h := &ed.view.heights
 	line := min(ed.anchorLine, max(h.n-1, 0))
-	ed.scrollY = max(0, min(h.top(line)+ed.anchorOff, ed.scrollMax()))
+	top := h.top(line)
+	if ed.anchorRows {
+		top = ed.rowTop(line)
+	}
+	ed.scrollY = max(0, min(top+ed.anchorOff, ed.scrollMax()))
 }
 
 // doReveal scrolls the newest caret into view.
@@ -691,11 +819,12 @@ func (ed *editor) doReveal() {
 	lh := float64(v.lineHeight)
 	top, bottom := float64(cr.Y), float64(cr.Y+cr.H)
 	h := float64(ed.viewH)
-	margin := min(3*lh, max(0, (h-lh)/2))
+	height := min(float64(cr.H), h)
+	margin := min(float64(ed.o.scrollMargin)*lh, max(0, (h-height)/2))
 	switch mode {
 	case revealCenter:
 		if top < ed.scrollY || bottom > ed.scrollY+h {
-			ed.setScroll(top - (h-lh)/2)
+			ed.setScroll(top - (h-height)/2)
 		}
 	case revealTop:
 		ed.setScroll(top - margin)
@@ -706,15 +835,24 @@ func (ed *editor) doReveal() {
 			ed.setScroll(bottom + margin - h)
 		}
 	}
-	// Sideways.
+	// Sideways, the whole of the selection: the caret at the left edge
+	// would hide the start of the text selected, as a find bar's match.
+	// The ends of a selection spanning lines are on their own lines: only
+	// the one on the caret's counts.
 	w := ed.r.W - ed.textX - 8
-	if !v.wrap && w > 0 {
-		x := cr.X
+	// A stand-in caret stays fixed horizontally with its block.
+	if !v.wrap && w > 0 && !v.heights.isHidden(line) {
+		start, end := cr.X, cr.X
+		if p := ed.primary(); !p.empty() {
+			if r, ok := ed.caretRect(p.start()); ok && r.Y == cr.Y {
+				start = r.X
+			}
+		}
 		em := v.charWidth * 2
-		if x-em < ed.scrollX {
-			ed.scrollX = max(0, x-em)
-		} else if x+em > ed.scrollX+w {
-			ed.scrollX = x + em - w
+		if start-em < ed.scrollX {
+			ed.scrollX = max(0, start-em)
+		} else if end+em > ed.scrollX+w {
+			ed.scrollX = end + em - w
 		}
 	}
 }
@@ -722,6 +860,28 @@ func (ed *editor) doReveal() {
 func (ed *editor) unfoldLine(line int) {
 	ed.folds = slices.DeleteFunc(ed.folds, func(f fold) bool { return line > f.start && line <= f.end })
 }
+
+// askReveal asks the containers around the editor to bring the text at off
+// into view, unless that is the text they brought into view last: one the
+// app asks for again every frame would keep the user from scrolling it
+// away.
+func (ed *editor) askReveal(off int) {
+	if off == ed.revealed {
+		return
+	}
+	ed.askRevealNow(off)
+}
+
+// askRevealNow asks for the text at off to come into view, as the user
+// asked for it, even one that came into view before.
+func (ed *editor) askRevealNow(off int) {
+	ed.revealed, ed.revealAt = off, off
+}
+
+// forgetReveal makes the text at the next ask come into view, though it
+// did before: a bar opened anew shows its match, not where the user
+// scrolled away from it.
+func (ed *editor) forgetReveal() { ed.revealed = -1 }
 
 // gutterWidth returns the width of the gutter: the numbers, the fold
 // markers and the bars of changes.

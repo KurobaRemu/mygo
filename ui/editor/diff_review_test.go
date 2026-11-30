@@ -132,6 +132,50 @@ func TestReviewDiffNoContext(t *testing.T) {
 	}
 }
 
+// Sticky deleted lines and spacers on collapsed lines keep the diff's
+// line lookup. They are not app blocks standing in for hidden source.
+func TestReviewDiffNoContextHitTest(t *testing.T) {
+	old := "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+	nw := strings.Replace(old, "f\n", "", 1)
+	for _, layout := range []DiffLayout{DiffUnified, DiffSplit} {
+		t.Run(fmt.Sprint(layout), func(t *testing.T) {
+			d := &DiffState{Old: NewBuffer(old), New: NewBuffer(nw), ContextLines: -1, Layout: layout}
+			tt := ui.NewTester(func(c *ui.Context) { DiffView(c, d).Fill() }, 600, 400)
+			tt.Frame()
+			tt.Frame()
+			ed := &d.eds[1]
+			h := &ed.view.heights
+			kind := blockDeleted
+			if layout == DiffSplit {
+				kind = blockSpacer
+			}
+			seen := 0
+			ed.eachBlock(0, h.n-1, func(b *block, top float64) {
+				if b.kind != kind {
+					return
+				}
+				seen++
+				if !b.sticky || !h.isHidden(b.line) || b.line == 0 {
+					t.Fatalf("expected a sticky diff block on a collapsed line: %+v", b)
+				}
+				for _, y := range []float64{top, top + float64(b.height)/2} {
+					// With every unchanged line collapsed, lookup falls
+					// back to line 0, not the block's hidden line.
+					if got := h.lineAt(y); got != 0 {
+						t.Errorf("kind %d at height %v: line %d, want 0", b.kind, y, got)
+					}
+					if got, want := ed.offsetAt(0, y), ed.view.text.LineEnd(0); got != want {
+						t.Errorf("kind %d at height %v: offset %d, want %d", b.kind, y, got, want)
+					}
+				}
+			})
+			if seen == 0 {
+				t.Fatalf("no diff block of kind %d was tested", kind)
+			}
+		})
+	}
+}
+
 // Both sides of a split view wrap alike where their line counts have
 // different numbers of digits.
 func TestReviewDiffWrapGutters(t *testing.T) {
@@ -191,6 +235,68 @@ func TestReviewDiffDeletionAtEnd(t *testing.T) {
 	st.Run(RevertHunk)
 	if got := st.Buffer.String(); got != "a\nb\nc" {
 		t.Fatalf("reverted into %q", got)
+	}
+}
+
+// Lines added after a text's final newline are marked where git marks
+// them, not one line low, and the empty line after the last newline,
+// which git counts as no line, is never marked: compared at once, after
+// typing, against an empty base, and in an editable diff.
+func TestReviewDiffLinesAddedAfterFinalNewline(t *testing.T) {
+	marks := func(st *State) []int {
+		var out []int
+		for line := range st.Buffer.LineCount() {
+			out = append(out, st.ed.gitDiff.status(line))
+		}
+		return out
+	}
+	for _, c := range []struct {
+		base, text string
+		marks      []int
+		hunks      []DiffHunk
+	}{
+		{"a\n}\n", "a\n}\n\n// changed\n", []int{0, 0, 1, 1, 0}, []DiffHunk{{2, 2, 2, 4}}},
+		{"a\n", "a\n\n", []int{0, 1, 0}, []DiffHunk{{1, 1, 1, 2}}},
+		{"", "a\nb\n", []int{1, 1, 0}, []DiffHunk{{0, 0, 0, 2}}},
+	} {
+		st := &State{Buffer: NewBuffer(c.text), DiffBase: NewBuffer(c.base)}
+		tt := ui.NewTester(func(cx *ui.Context) { View(cx, st).Fill().AutoFocus() }, 400, 200)
+		tt.Frame()
+		if got := marks(st); !slices.Equal(got, c.marks) {
+			t.Errorf("%q to %q: marks %v, want %v", c.base, c.text, got, c.marks)
+		}
+		last := strings.LastIndex(c.text[:len(c.text)-1], "\n") + 1
+		st.Select(last, last)
+		st.Run(RevertHunk)
+		if got := st.Buffer.String(); got != c.base {
+			t.Errorf("%q to %q: reverted into %q", c.base, c.text, got)
+		}
+
+		typed := &State{Buffer: NewBuffer(c.base), DiffBase: NewBuffer(c.base)}
+		tt = ui.NewTester(func(cx *ui.Context) { View(cx, typed).Fill().AutoFocus() }, 400, 200)
+		tt.Frame()
+		typed.Buffer.Edit(Edit{Start: len(c.base), End: len(c.base), Text: c.text[len(c.base):]})
+		tt.Frame()
+		if got := marks(typed); !slices.Equal(got, c.marks) {
+			t.Errorf("%q typed to %q: marks %v, want %v", c.base, c.text, got, c.marks)
+		}
+
+		d := &DiffState{Old: NewBuffer(c.base), New: NewBuffer(c.text), Editable: true}
+		if got := d.Hunks(); !slices.Equal(got, c.hunks) {
+			t.Errorf("%q to %q: editable diff's hunks %v, want %v", c.base, c.text, got, c.hunks)
+		}
+	}
+
+	// Lines added that then touch a change before them are one change.
+	st := &State{Buffer: NewBuffer("y\n"), DiffBase: NewBuffer("y\n")}
+	tt := ui.NewTester(func(cx *ui.Context) { View(cx, st).Fill().AutoFocus() }, 400, 200)
+	tt.Frame()
+	for _, e := range []Edit{{Start: 2, End: 2, Text: "y"}, {Start: 0, End: 2, Text: "\n"}, {Start: 1, End: 2}} {
+		st.Buffer.Edit(e)
+		tt.Frame()
+	}
+	if got, want := marks(st), []int{2, 0}; !slices.Equal(got, want) {
+		t.Errorf("%q against \"y\\n\": marks %v, want %v", st.Buffer.String(), got, want)
 	}
 }
 

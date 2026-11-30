@@ -17,7 +17,8 @@ type DiffState struct {
 	// Old and New are the texts compared; empty buffers are made when
 	// nil. New is the one edited when Editable, and can be the buffer of
 	// an editor's too: an edit in either shows in both. An empty text has
-	// no lines, as of a file added or deleted: its side numbers none.
+	// no lines, as of a file added or deleted: its side shows and numbers
+	// none, unless Editable, where typing starts on the line it shows.
 	Old, New *Buffer
 	// Layout shows the texts side by side, or one over the other.
 	Layout DiffLayout
@@ -54,8 +55,15 @@ type DiffState struct {
 	// Wrap wraps long lines rather than scrolling them sideways.
 	Wrap bool
 	// FitContent makes the viewer as high as its lines, as a file of a
-	// list of them, rather than scrolling them itself.
+	// list of them, rather than scrolling them itself. The containers
+	// around it scroll it: its find bar and go to line bring their text
+	// into view through them, and the bars stick to the top of the part
+	// of the diff those containers show.
 	FitContent bool
+	// ScrollPastEnd lets the lines scroll up until the last is at the top,
+	// as State's do unless NoScrollPastEnd, so that GoToHunk can bring a
+	// change near the end to the middle of the view too.
+	ScrollPastEnd bool
 	// KeepScrollbars and NoScrollbars are those of State: the scroll
 	// bars stay with the pointer away, or are taken away with their room.
 	KeepScrollbars bool
@@ -72,7 +80,10 @@ type DiffState struct {
 	// new lines Old's, as an agent's changes are reviewed.
 	HunkActions bool
 	// LineSelection lets the numbers of lines be clicked and dragged to
-	// select lines, which OnLineSelection reports.
+	// select lines, which OnLineSelection reports. A drag selects from the
+	// line pressed to the one under the pointer, on the side it started
+	// on, and scrolls the view while it is held above or below it;
+	// DraggingLines reports it.
 	LineSelection   bool
 	OnLineSelection func(DiffLineRange)
 	// OnGutterButton shows a + on the gutter of the line under the
@@ -120,6 +131,9 @@ type DiffState struct {
 	expandV     int
 	selected    DiffLineRange
 	hasSel      bool
+	// selAnchor is the line of selected a drag or Shift-click extends
+	// from: the one pressed, or the end Shift-click left in place.
+	selAnchor int
 	// oldActive is set while the old side of a split view has the
 	// keyboard, and stays after it goes, until the new side has it.
 	oldActive bool
@@ -315,13 +329,26 @@ func (d *DiffState) CollapseAll() {
 // there are.
 func (d *DiffState) SelectedLines() (DiffLineRange, bool) { return d.selected, d.hasSel }
 
+// DraggingLines reports whether a drag over the numbers of lines is
+// selecting them, so that an app acting on the lines selected, as a git
+// client staging them, can act once the drag is released: the frame the
+// release brings reports false.
+func (d *DiffState) DraggingLines() bool {
+	for i := range d.eds {
+		if g := &d.eds[i].gesture; g.active && g.drag != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // SetSelectedLines selects lines, as clicking their numbers does; ok
 // false clears the selection.
 func (d *DiffState) SetSelectedLines(r DiffLineRange, ok bool) {
 	if r.End < r.Start {
 		r.Start, r.End = r.End, r.Start
 	}
-	d.selected, d.hasSel = r, ok
+	d.selected, d.hasSel, d.selAnchor = r, ok, r.Start
 }
 
 // GoToHunk puts the caret of the active side (ActiveSide) at the start
@@ -343,6 +370,13 @@ func (d *DiffState) GoToHunk(i int) {
 	ed.setSels([]sel{ed.newSel(off, off)}, revealCenter)
 }
 
+// Focus gives the keyboard to the editor of the active side when the
+// viewer is next built, so that its caret shows, as after GoToHunk from
+// a button.
+func (d *DiffState) Focus() {
+	d.editorOf(d.ActiveSide()).refocus = true
+}
+
 // ScrollY returns how far the diff's rows are scrolled up, in DIPs, as the
 // last frame laid them out, however they were scrolled: by the wheel, the
 // keys, the scroll bar, GoToHunk or SetScrollY. It is the new side's, which
@@ -353,6 +387,9 @@ func (d *DiffState) ScrollY() float64 { return d.eds[1].scrollY }
 
 func (d *DiffState) SetScrollY(y float64) {
 	ed := d.editorOf(DiffNew)
+	// The position asked for stands, as State.SetScrollY's does, though
+	// the sides are there already or not laid out yet.
+	d.eds[0].reveal, d.eds[1].reveal = revealNone, revealNone
 	if d.Layout == DiffSplit && !d.FitContent {
 		// Both sides, which the frame keeps together (sharedScroll).
 		d.scroll.set(y)
@@ -446,20 +483,12 @@ func blockTop(h *heights, line int, below bool, is func(b *block) bool) (float64
 func (d *DiffState) deletedTop(line int) float64 {
 	ed := &d.eds[1]
 	h := &ed.view.heights
-	n := h.n
+	n := d.shownLines(ed.view.text, false)
 	for i, hk := range d.model.hunks {
 		if line < hk.A0 || line >= hk.A1 {
 			continue
 		}
-		// Where prepare put the block: above the change's first new line,
-		// or below the last line of the text.
-		at, below := hk.B0, false
-		if at >= n {
-			at, below = n-1, true
-		}
-		if at < 0 {
-			return 0
-		}
+		at, below := deletedAt(hk.B0, n)
 		// The line's top in the block by the tops prepare kept with it,
 		// which an edit since the last frame leaves as they were.
 		var blk block
@@ -565,9 +594,11 @@ func (d *DiffState) sideOptions(old bool) options {
 		readOnly: old || !d.Editable, font: d.Font, lineHeight: d.LineHeight, tabSize: d.TabSize,
 		wrap: d.Wrap, lineNumbers: LineNumbersOn, whitespace: WhitespaceNone, autoClose: true,
 		theme: d.Theme, bindings: d.Bindings, fitContent: d.FitContent, minDigits: digits,
+		scrollPastEnd:  d.ScrollPastEnd && !d.FitContent,
 		keepScrollbars: d.KeepScrollbars, hideScrollbars: d.NoScrollbars,
 		renderFindBar: d.RenderFindBar, renderGoToLine: d.RenderGoToLine,
 	}
+	o.scrollMargin = defaultScrollMargin
 	if d.NoLineNumbers {
 		o.lineNumbers = LineNumbersOff
 	}
@@ -602,8 +633,10 @@ func DiffView(c *ui.Context, d *DiffState) ui.Element {
 	t := c.Theme()
 	ct := d.Theme.resolve(t)
 	opts := d.sideOptions
-	d.sides[0] = diffSide{d: d, old: true, hide: d.sides[0].hide, blks: d.sides[0].blks}
-	d.sides[1] = diffSide{d: d, unified: d.Layout == DiffUnified, hide: d.sides[1].hide, blks: d.sides[1].blks}
+	// The sides are made again each build, and keep the version of their
+	// hidden lines across them, for the find bar's matches to hold of it.
+	d.sides[0] = diffSide{d: d, old: true, hide: d.sides[0].hide, blks: d.sides[0].blks, hideV: d.sides[0].hideV}
+	d.sides[1] = diffSide{d: d, unified: d.Layout == DiffUnified, hide: d.sides[1].hide, blks: d.sides[1].blks, hideV: d.sides[1].hideV}
 	if d.Layout == DiffUnified {
 		d.oldView.setTheme(ct)
 		d.oldView.setBuffer(d.Old)
@@ -956,18 +989,45 @@ func (d *DiffState) selectLine(side DiffSide, line int, extend bool) {
 	switch {
 	case extend && d.hasSel && d.selected.Side == side:
 		if line < d.selected.Start {
-			d.selected.Start = line
+			d.selected.Start, d.selAnchor = line, d.selected.End
 		} else {
-			d.selected.End = line
+			d.selected.End, d.selAnchor = line, d.selected.Start
 		}
 	case d.hasSel && d.selected.Side == side && d.selected.Start == line && d.selected.End == line:
 		d.hasSel = false
 	default:
-		d.selected, d.hasSel = DiffLineRange{Side: side, Start: line, End: line}, true
+		d.selected, d.hasSel, d.selAnchor = DiffLineRange{Side: side, Start: line, End: line}, true, line
 	}
 	if d.OnLineSelection != nil && d.hasSel {
 		d.OnLineSelection(d.selected)
 	}
+}
+
+// dragLine extends the selection from its anchor to a line of its side
+// the pointer drags over, reporting it when it changes. Lines of the
+// other side, as the added lines below deleted ones in a unified view,
+// leave it as it is.
+func (d *DiffState) dragLine(side DiffSide, line int) {
+	if !d.hasSel || side != d.selected.Side {
+		return
+	}
+	r := DiffLineRange{Side: side, Start: min(d.selAnchor, line), End: max(d.selAnchor, line)}
+	if r == d.selected {
+		return
+	}
+	d.selected = r
+	if d.OnLineSelection != nil {
+		d.OnLineSelection(r)
+	}
+}
+
+// deletedLineAt returns the old line of a unified view's deleted block b
+// at height y from the block's top, by the tops of its lines, the
+// annotations under a line its own.
+func (d *DiffState) deletedLineAt(b *block, y float64) int {
+	tops := d.deletedTops[b.hunk]
+	i := sort.Search(len(tops), func(i int) bool { return tops[i] > y })
+	return b.from + min(max(i-1, 0), b.to-b.from-1)
 }
 
 // activeHunk returns the hunk under the pointer on either side, or else

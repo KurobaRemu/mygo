@@ -36,10 +36,12 @@ mygo.NewWindow(mygo.WindowOptions{Title: "Inspector", Content: ui.View(app.view)
 | `Content` | 显示 MyGo 绘制的[原生 UI](ui/README.md)，而不是页面 |
 | `Width`, `Height` | 窗口的尺寸；使用 `UseContentSize` 时则是其所显示内容的尺寸 |
 | `X`, `Y` | 左上角；两者都为 0 时窗口居中 |
+| `Position` | 左上角，0, 0 也按原样放置：窗口不会居中，并忽略 `X`、`Y` |
 | `MinWidth`, `MinHeight`, `MaxWidth`, `MaxHeight` | 调整大小的限制；0 表示没有限制 |
 | `FitContent` | 按页面内容的大小设置页面区域，并在上面的限制内跟随它，如同[浮出窗口](#让浮出窗口适应其内容) |
 | `StateKey` | 在此键下记住窗口的边界和状态，见[下文](#记住窗口的位置) |
 | `Hidden` | 创建窗口但不显示它 |
+| `ConsumeActivationClick` | 对非键窗口的首次点击仅使其成为键窗口，不将按下事件传递给页面、原生 UI 或嵌入的 WebView（macOS、Windows）；系统窗口控件保留各自的行为，但自定义标题栏拖拽区域（`--app-region: drag`、`ui.Element.DragWindow`）需先激活窗口才能拖拽。在 Windows 上，未使用 `Content` 的普通 WebView2 页面窗口会在非激活时禁用其 WebView2 子控件，因此在窗口激活前无法接收滚轮滚动、悬停和文件拖放；原生 UI 与嵌入的 WebView 在非激活时仍保留这三项能力。默认情况下，该按下事件也会传递给内容 |
 | `Maximized`, `FullScreen` | 以最大化或全屏创建它 |
 | `Frameless` | 没有标题栏和边框：由页面绘制它们，见[自定义标题栏](frontend.md#自定义标题栏)，或[原生 UI](ui/windows.md) |
 | `TitleBarStyle` | 隐藏标题栏，但让窗口按钮浮在页面上方，见[自定义标题栏](frontend.md#自定义标题栏)，或浮在[原生 UI](ui/windows.md) 上方 |
@@ -48,17 +50,17 @@ mygo.NewWindow(mygo.WindowOptions{Title: "Inspector", Content: ui.View(app.view)
 | `HideWindowButtons` | 让隐藏式标题栏的窗口按钮不显示，并保留其可调整大小的上边缘、阴影和圆角：页面绘制自己的按钮，并调用 `Minimize`、`Maximize`、`Unmaximize` 和 `Close` |
 | `Transparent`, `Vibrancy` | 透明窗口，以及透明页面或[原生 UI](ui/windows.md) 背后的材质（macOS、Windows 11 22H2）：`VibrancyGlass` 和 `VibrancyGlassClear` 是 macOS 26 的 Liquid Glass。在 Windows 上，原生 UI 的透明窗口在未绘制任何内容的地方会透出背后的内容，而带材质的窗口没有菜单栏：Alt 和 F10 会以弹出菜单打开它的菜单 |
 | `VibrancyTint` | 为 Liquid Glass 着色，使用 CSS 语法，如 `"rgba(0, 122, 255, 0.3)"` 或 `"light-dark(...)"`；其他材质和平台会忽略它（macOS 26）。`SetVibrancyTint` 之后可以更改它 |
-| `CornerRadius` | 给无边框窗口加圆角：在 macOS 上，其内容和材质会被裁切到这些圆角；Windows 11 则会给它加上自己的圆角 |
+| `CornerRadius` | 给无边框窗口加圆角：在 macOS 上，其内容和材质会被裁切到这些圆角；Windows 11 则会给它加上自己的圆角。Windows 10 和 Linux 的窗口保持直角，`Transparent` 的无边框窗口由原生 UI 自己把每帧裁切到这个半径；在 Linux 上，隐藏标题栏的 `Transparent` 窗口也是如此 |
 | `BackgroundColor` | 在页面绘制之前填充窗口，使用 CSS 语法，如 `"#1e1e1e"`，或 `"light-dark(#f5f5f7, #1e1e1e)"` 以跟随外观 |
 | `Opacity` | 0 到 1 之间 |
 | `IgnoreMouseEvents` | 创建窗口时就让鼠标穿透到它背后的内容，如同之后调用 `SetIgnoreMouseEvents(true)`（见[点击穿透窗口](#点击穿透窗口)） |
-| `DisableResize`, `DisableMove`, `DisableMinimize`, `DisableMaximize`, `DisableClose`, `DisableFullScreen`, `DisableShadow` | 去掉相应能力。在 Wayland 下的 Linux 上，`DisableShadow` 让无边框窗口或隐藏式标题栏去掉 GTK 在它们周围绘制的阴影和边框 |
+| `DisableResize`, `DisableMove`, `DisableMinimize`, `DisableMaximize`, `DisableClose`, `DisableFullScreen`, `DisableShadow` | 去掉相应能力。在 Wayland 下的 Linux 上，`DisableShadow` 让无边框窗口或隐藏式标题栏去掉 GTK 在它们周围绘制的阴影和边框。在 Windows 上，同时设置 `DisableShadow` 和 `DisableResize`、且没有 `CornerRadius` 的无边框窗口不显示任何系统的东西：它可以是任意大小，小于 Windows 给带标题栏的窗口保留的 136×39 像素，面板也保持直角 |
 | `AlwaysOnTop` | 让窗口保持在其他窗口之上；在 Wayland 下仅限不在任务栏中的无边框窗口，见[点击穿透窗口](#点击穿透窗口) |
 | `SkipTaskbar` | 让窗口不出现在任务栏中（Linux、Windows） |
 | `AutoHideMenuBar` | 只在键盘焦点进入菜单栏时（按 Alt 或 F10）显示菜单栏（Linux、Windows），见[菜单栏](menus.md#菜单栏) |
 | `Parent`, `Modal` | 子窗口，对其父窗口模态，也可以是[叠在浮出窗口上的对话框](#叠在浮出窗口上的对话框)；对于紧挨其某一部分放置的窗口，见[浮出窗口](#浮出窗口) |
 | `Panel` | 启动器或快速输入的窗口，浮在所有应用之上，见[面板](#面板) |
-| `Page` | 窗口的[页面](#页面)选项：其预加载脚本、受信任的来源、Web 检查器、缩放、用户代理及其后缀、滑动和捏合 |
+| `Page` | 窗口的[页面](#页面)选项：其预加载脚本、受信任的来源、Web 检查器、缩放、用户代理及其后缀、滑动、捏合和用户的缩放 |
 
 ## 无闪烁地显示窗口
 
@@ -192,6 +194,16 @@ win.Focus()             // Blur, IsFocused
   ```
 
 - `FlashFrame(true)` 请求注意：任务栏按钮闪烁（Windows）、窗口被标记为紧急（Linux）或 Dock 图标弹跳（macOS）。
+- `SetThumbBar` 在任务栏中窗口实时预览的下方放置缩略图工具栏（Windows）：一排最多 7 个小按钮，每个按钮有一个 PNG 图标、一段工具提示和一种状态：
+
+  ```go
+  win.SetThumbBar([]mygo.ThumbButton{
+      {Icon: back, ToolTip: "Back", Click: func(b *mygo.ThumbButton, win *mygo.Window) { goBack() }},
+      {Icon: play, ToolTip: "Play", Click: func(b *mygo.ThumbButton, win *mygo.Window) { play() }},
+  })
+  ```
+
+  首次调用确定按钮的数量和顺序（shell 的 `ThumbBarAddButtons` 只允许这样）；后续调用更新图标（传入新 PNG，或传 nil / 相同的 PNG 以保留原图标）、工具提示、`Disabled` 和 `Hidden` 状态，并替换 `Click` 函数。最重要的按钮放在前面：空间不足时工具栏从右侧截断。按钮的 `Click` 在主线程运行。其他平台上 `SetThumbBar` 返回 `errors.ErrUnsupported`。
 
 ## 活动与非活动窗口
 
@@ -362,6 +374,8 @@ fl := mygo.NewFlyout(mygo.FlyoutOptions{
 ```go
 mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory) // no Dock icon (macOS)
 mygo.App.OnWindowAllClosed(func() {})                     // keep running with no window
+var quitting bool // a quit closes the panel
+mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
 
 mygo.App.WhenReady(func() {
 	panel := mygo.NewWindow(mygo.WindowOptions{
@@ -375,10 +389,13 @@ mygo.App.WhenReady(func() {
 		URL:         "/launcher",
 	})
 	// Hide rather than close, so that it shows at once the next time:
-	// on Escape, Cmd-W or Alt-F4, and as the user goes elsewhere.
+	// on Escape, Cmd-W or Alt-F4, and as the user goes elsewhere. A quit
+	// closes it: a window kept open cancels the quit.
 	panel.OnClose(func(e *mygo.CloseEvent) {
-		e.PreventDefault()
-		panel.Hide()
+		if !quitting {
+			e.PreventDefault()
+			panel.Hide()
+		}
 	})
 	panel.OnBlur(panel.Hide)
 
@@ -404,7 +421,7 @@ mygo.App.WhenReady(func() {
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
-| 窗口 | 一个带不激活样式的 `NSPanel`，从不是主窗口 | 一个工具窗口（`_NET_WM_WINDOW_TYPE_UTILITY`），保持在上面，不出现在任务栏和分页器中；Wayland 下是覆盖层的绘制表面（gtk-layer-shell） | 一个置顶的工具窗口（`WS_EX_TOOLWINDOW`），由一个隐藏窗口拥有，因此从不会有任务栏按钮，带 Windows 11 的圆角 |
+| 窗口 | 一个带不激活样式的 `NSPanel`，从不是主窗口 | 一个工具窗口（`_NET_WM_WINDOW_TYPE_UTILITY`），保持在上面，不出现在任务栏和分页器中；Wayland 下是覆盖层的绘制表面（gtk-layer-shell） | 一个置顶的工具窗口（`WS_EX_TOOLWINDOW`），由一个隐藏窗口拥有，因此从不会有任务栏按钮，带 Windows 11 的圆角，同时设置 `DisableShadow` 和 `DisableResize` 的无边框面板除外 |
 | 工作区 | 每个 Space，作为全屏辅助窗口（`CanJoinAllSpaces`、`FullScreenAuxiliary`），不在 Mission Control 和窗口循环中 | 每个工作区（粘性） | 它显示所在的虚拟桌面 |
 | 键盘 | 键窗口，应用保持非活动 | 活动窗口；在层 shell 的绘制表面上，显示期间独占 | 前台窗口，全局快捷键的按键让它取得 |
 
@@ -456,7 +473,7 @@ pet.SetInputRegion([]mygo.Rectangle{character, {X: 10, Y: 10, Width: 220, Height
 | `OnResize`, `OnMove` | 它被调整大小或移动 |
 | `OnMaximize`, `OnUnmaximize`, `OnMinimize`, `OnRestore` | 其状态改变 |
 | `OnEnterFullScreen`, `OnLeaveFullScreen` | 它进入或离开全屏 |
-| `OnReadyToShow` | 其第一个页面已准备好显示，或其原生 UI 绘制了第一帧 |
+| `OnReadyToShow` | 其第一个页面已准备好显示或加载失败（除非 `OnDidFailLoad` 的监听器加载了另一个页面，那么窗口会等待该页面），或其原生 UI 绘制了第一帧 |
 | `OnFileDrop` | 文件被拖放到其页面上，见[拖放的文件](frontend.md#拖放的文件)，或拖放到未接收它们的原生 UI 上，见[拖放的文件](ui/input.md#拖入的文件) |
 
 在关闭有未保存更改的窗口之前询问：
@@ -520,6 +537,7 @@ mygo.NewWindow(mygo.WindowOptions{
 | `PictureInPicture` | 让页面的视频进入画中画，见[画中画](#画中画)（macOS；WebView2 已经允许） |
 | `SwipeNavigation` | 水平滑动会在页面历史中后退和前进，如同浏览器，见[手势](#滑动和捏合) |
 | `PinchZoom` | 捏合会放大页面，如同浏览器，见[手势](#滑动和捏合) |
+| `ZoomControl` | 用户可以用 Ctrl+滚轮缩放页面，如同浏览器，见[用户的缩放](#用户的缩放) |
 | `UserAgentSuffix` | 附加到用户代理而不是替换它（`UserAgent` 会替换），如 `"MyApp/1.2"`；它也会附加到 `UserAgent`，`SetUserAgent` 会保留它，且会去掉首尾空格 |
 | `ContentRules` | 阻止页面加载的内容并隐藏页面一部分的规则，见[阻止内容](#阻止内容) |
 | `BackgroundThrottling` | `ThrottlingOn`（web view 自己的）或 `ThrottlingOff`，后者让页面在其窗口隐藏、最小化或被覆盖时继续运行，见[后台页面](#后台页面) |
@@ -534,7 +552,7 @@ mygo.NewWindow(mygo.WindowOptions{
 |---|---|
 | `OnWillNavigate(func(e *mygo.NavigateEvent))` | 页面即将导航，例如点击链接之后；`e.PreventDefault()` 取消它。`e.UserInitiated` 表示导航是否由用户的手势开始——点击链接，或点击后由处理器设置 `location.href`——还是页面脚本自行发起。`LoadURL` 及其同类不会调用它，页面的 iframe 也不会，除了 Linux 上 WebKitGTK 2.56 之前的版本，那里无法告知导航来自哪个框架：在那里它也会为 iframe 的导航调用，但 `srcdoc` 的除外。 |
 | `OnDidNavigate(func(url string))` | 一次导航已提交 |
-| `OnDOMReady` | 页面的 DOM 已就绪（`DOMContentLoaded`） |
+| `OnDOMReady` | 页面的 DOM 已就绪（`DOMContentLoaded`），或者 Web 视图在后退或前进时按离开时的原样再次显示该页面 |
 | `OnDidFinishLoad` | 页面完成加载 |
 | `OnDidFailLoad(func(err *mygo.LoadError))` | 页面加载失败 |
 | `OnPageTitleUpdated(func(e *mygo.TitleEvent))` | 页面的 `<title>` 改变；阻止该事件会保持窗口标题不变 |
@@ -578,6 +596,31 @@ mygo.NewWindow(mygo.WindowOptions{
 | Windows | 触摸屏上的滑动（`IsSwipeNavigationEnabled`） | 触摸屏的捏合（`IsPinchZoomEnabled`）；没有 `ICoreWebView2Settings5` 的 WebView2 Runtime 总是缩放 |
 
 WebKitGTK 和 WebView2 默认开启捏合，WebView2 还默认开启滑动：除非页面要求，MyGo 会关闭它们。
+
+### 表单自动填充
+
+WebView2 会记住输入到页面字段里的内容，并在字段聚焦时给出建议。MyGo 会关掉这项（`ICoreWebView2Settings4` 的 `IsGeneralAutofillEnabled`），因为 WKWebView 和 WebKitGTK 不保留表单历史。这个设置属于会话，所以同一个会话里的每个页面都是关着的，窗口页面和 [web view](ui/web-view.md) 页面都一样。没有 Settings4 的 WebView2 Runtime（1.0.902.49 之前）保持它自己的行为，即开启。密码保存保持关闭，这已经是 WebView2 的默认值。
+
+### 用户的缩放
+
+页面按应用的缩放而缩放：通过 `ZoomFactor` 和 `SetZoomFactor`，或“视图”菜单中的缩放菜单项（`RoleZoomIn`、`RoleZoomOut` 和 `RoleResetZoom`，macOS 默认菜单中的也是），而不像在浏览器中那样随用户缩放，这与桌面应用的惯例一致：页面就是其界面的应用，会让页面保持它布局时的大小。`ZoomControl` 让用户也能缩放页面，窗口页面和 [web view](ui/web-view.md) 页面均适用：
+
+```go
+mygo.NewWindow(mygo.WindowOptions{
+	URL:  "/manual/",
+	Page: mygo.PageOptions{ZoomControl: true},
+})
+```
+
+| | `ZoomControl` |
+|---|---|
+| Windows | Ctrl+滚轮，以及在 WebView2 自带按键开启时的 Ctrl+加号和 Ctrl+减号，这些按键随[检查器](frontend.md#网页检查器)一起提供（`IsZoomControlEnabled`） |
+| macOS | 无：WKWebView 自身不会因任何按键或滚轮而缩放 |
+| Linux | 无：WebKitGTK 自身不会因任何按键或滚轮而缩放 |
+
+`Page.ZoomFactor` 会报告用户的缩放，页面也会像得知 `SetZoomFactor` 的缩放那样得知它。WebView2 会为每个站点记住一个缩放：页面导航到另一个站点时，它可能恢复该站点上次的缩放，`ZoomFactor` 也会随之变化。
+
+在有 `ZoomControl` 之前，WebView2 允许用户用 Ctrl+滚轮缩放每个页面：仍应如此缩放的页面需要设置它。
 
 ### 主题色
 

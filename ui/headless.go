@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"image"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -43,6 +44,10 @@ type headless struct {
 	opened        []string
 	// escapes counts the Escapes nothing handled.
 	escapes int
+	// stack is the system's stack of screens tests give the window, and
+	// touch what its touch screen's system shows.
+	stack platform.StackSurface
+	touch platform.TouchSurface
 	// titleDoubles counts the double clicks a DragWindow handle left to
 	// the window.
 	titleDoubles int
@@ -54,6 +59,7 @@ type headless struct {
 	// posts them to the main thread.
 	later  []func()
 	bar    TitleBar
+	inset  platform.Insets
 	access *platform.AccessTree
 	// told are the announcements of the trees, and announced those the
 	// view made; alerts are what the trees told to read at once, and
@@ -110,8 +116,8 @@ func (h *headless) framesAtOnce() bool                { return h.atOnce }
 func (h *headless) occluded() bool                    { return h.hidden }
 
 // textSystem returns the window's text system, making its own the first
-// time, as a Tester's window shapes and paints apart from the others'
-// shared one (#1722).
+// time, as a Recorder's window shapes and paints apart from the others'
+// shared one (#1722); a Tester's takes one before (testerTexts).
 func (h *headless) textSystem() *text.System {
 	if h.text == nil {
 		h.text = text.New()
@@ -195,6 +201,7 @@ func (h *headless) preferences() platform.Preferences { return h.prefs }
 func (h *headless) locale() string                    { return h.lang }
 func (h *headless) region() i18n.Region               { return h.reg }
 func (h *headless) titleBar() TitleBar                { return h.bar }
+func (h *headless) insets() platform.Insets           { return h.inset }
 func (h *headless) vibrancy() bool                    { return h.material }
 func (h *headless) active() bool                      { return !h.inactive }
 func (h *headless) invalidate() {
@@ -258,7 +265,9 @@ func (h *headless) image() *image.RGBA {
 func coreRender(view func(c *context), width, height int, scale float32) *image.RGBA {
 	t := coreNewTester(view, width, height)
 	t.SetScale(scale)
-	return t.Image()
+	img := t.Image()
+	t.end()
+	return img
 }
 
 // Tester runs a view without a window, as a test drives it: it renders
@@ -281,6 +290,11 @@ type Tester struct {
 	// how hard it presses (UsePointer).
 	pointer  PointerType
 	pressure float32
+	// mods are the modifier keys held by HoldModifiers.
+	mods platform.Modifiers
+	// textLeft gives the window's text system back to the Testers after
+	// this one as it ends (keepText).
+	textLeft runtime.Cleanup
 }
 
 // NewTester starts testing view in a window of width×height DIPs. Two
@@ -301,6 +315,11 @@ type TesterOptions struct {
 	Preferences Preferences
 	// Dark starts in the dark appearance (SetDark).
 	Dark bool
+	// Now is the time the Tester's clock starts at, which only Advance
+	// moves (Tester.Now): the same in every run, so that a drawing that
+	// reads the time (Painter.Now, Context.Now) draws the same pixels.
+	// The zero time starts it at the system's time, as NewTester does.
+	Now time.Time
 }
 
 // NewTesterWith starts testing view in a window of width×height DIPs, as
@@ -308,8 +327,15 @@ type TesterOptions struct {
 //
 //	tt := ui.NewTesterWith(view, 400, 300, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
 func coreNewTesterWith(view func(c *context), width, height int, o TesterOptions) *Tester {
-	h := &headless{w: float32(width), h: float32(height), scale: 1, prefs: platformPreferences(o.Preferences), dark: o.Dark}
-	t := &Tester{rt: newRuntime(view, h), h: h, now: time.Now()}
+	// The window's text system is one an earlier Tester left, or its own
+	// (testerTexts).
+	h := &headless{w: float32(width), h: float32(height), scale: 1, prefs: platformPreferences(o.Preferences), dark: o.Dark, text: takeTesterText()}
+	now := o.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t := &Tester{rt: newRuntime(view, h), h: h, now: now}
+	t.keepText()
 	t.rt.clock = t.Now
 	h.clock = t.Now
 	t.rt.collect = true
@@ -430,6 +456,14 @@ func (t *Tester) send(ev platform.SurfaceEvent) {
 	switch ev.Kind {
 	case platform.PointerMove, platform.PointerDown, platform.PointerUp:
 		ev.Pointer, ev.Pressure = platform.PointerKind(t.pointer), float64(t.pressure)
+		if ev.Touch {
+			ev.Pointer = platform.PointerTouch // TouchDown
+		}
+		ev.Mods |= t.mods
+	case platform.PointerScroll, platform.PointerZoom, platform.PointerLeave, platform.WebViewPress:
+		ev.Mods |= t.mods
+	case platform.SurfaceBlur:
+		t.mods = 0
 	}
 	if ev.Kind == platform.PointerDown && ev.Clicks == 0 {
 		// Counted as a backend counts.
@@ -485,6 +519,15 @@ func (t *Tester) SetZoom(z float32) {
 // title bar take, which Context.TitleBar returns.
 func (t *Tester) SetTitleBar(bar TitleBar) {
 	t.h.bar = bar
+	t.Frame()
+}
+
+// SetInsets sets how far in from each edge the window is covered, in DIPs,
+// as a phone's bars, cutout and keyboard cover its screen: the view lays
+// out inside them.
+func (t *Tester) SetInsets(top, right, bottom, left float32) {
+	enableTouch()
+	t.h.inset = platform.Insets{Top: float64(top), Right: float64(right), Bottom: float64(bottom), Left: float64(left)}
 	t.Frame()
 }
 
@@ -759,8 +802,9 @@ func (t *Tester) ClickWith(mods Modifiers, s string) error {
 	return nil
 }
 
-// ClickAtWith clicks at (x, y), in DIPs, holding the modifier keys mods:
-// a web view that takes the pointer there (WebViewAt) takes the click.
+// ClickAtWith clicks at (x, y), in DIPs, holding the modifier keys mods
+// (combined with any held by HoldModifiers): a web view that takes the
+// pointer there (WebViewAt) takes the click.
 func (t *Tester) ClickAtWith(mods Modifiers, x, y float32) {
 	m := platform.Modifiers(mods)
 	if t.webViewPress(x, y, 0, m) {
@@ -928,6 +972,34 @@ func (t *Tester) webViewPress(x, y float32, button int, mods platform.Modifiers)
 	return true
 }
 
+// FingerDown puts a finger on a touch screen at (x, y); FingerMove moves it
+// and FingerUp lifts it: a press that moves pans what scrolls under it,
+// and lifted as it moves it flings it on, which advancing the clock
+// (Advance) shows.
+func (t *Tester) FingerDown(x, y float32) {
+	enableTouch()
+	t.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(x), Y: float64(y), Touch: true})
+	t.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: float64(x), Y: float64(y), Clicks: 1, Touch: true})
+}
+
+// FingerMove moves the finger on the screen to (x, y).
+func (t *Tester) FingerMove(x, y float32) {
+	t.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(x), Y: float64(y), Touch: true})
+}
+
+// FingerUp lifts the finger at (x, y).
+func (t *Tester) FingerUp(x, y float32) {
+	t.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: float64(x), Y: float64(y), Clicks: 1, Touch: true})
+	t.send(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
+}
+
+// FingerCancel ends the finger as the system does when it takes it away: as a
+// system gesture starts, or a call comes.
+func (t *Tester) FingerCancel() {
+	t.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: -1e6, Y: -1e6, Touch: true, Canceled: true})
+	t.send(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
+}
+
 // UsePointer has the pointer's presses and moves from now on come from
 // the device pointer pressing with pressure, from 0 to 1, as a pen's, which
 // a system tells: 0 is a mouse's, which tells none. The Tester starts with
@@ -953,10 +1025,26 @@ func (t *Tester) Scroll(x, y, dx, dy float32) {
 	t.send(platform.SurfaceEvent{Kind: platform.PointerScroll, X: float64(x), Y: float64(y), DX: float64(dx), DY: float64(dy), Precise: true})
 }
 
+// DragFiles drags files from another app over (x, y) without dropping
+// them, as from Finder, and reports whether an element there takes them:
+// the frame it draws then shows FileDragOver on that element. DragFilesOut
+// drags them out of the window again, and DropFiles drops them.
+func (t *Tester) DragFiles(x, y float32) bool {
+	taken := t.rt.event(platform.SurfaceEvent{Kind: platform.FileDragOver, X: float64(x), Y: float64(y)})
+	t.settle()
+	return taken
+}
+
+// DragFilesOut drags the files DragFiles dragged over the window out of it,
+// without dropping them, so that no element shows FileDragOver.
+func (t *Tester) DragFilesOut() {
+	t.send(platform.SurfaceEvent{Kind: platform.FileDragLeave})
+}
+
 // DropFiles drops files dragged from another app at (x, y), as from
 // Finder, and reports whether an element took them (DroppedFiles).
 func (t *Tester) DropFiles(x, y float32, paths ...string) bool {
-	t.send(platform.SurfaceEvent{Kind: platform.FileDragOver, X: float64(x), Y: float64(y)})
+	t.DragFiles(x, y)
 	taken := t.rt.event(platform.SurfaceEvent{Kind: platform.FileDrop, X: float64(x), Y: float64(y), Files: paths})
 	t.settle()
 	return taken
@@ -1003,9 +1091,11 @@ func (t *Tester) TouchCancel(id uint64) {
 }
 
 // HoldModifiers presses or lets go of modifier keys on their own, as holding
-// Cmd does, leaving mods held.
+// Cmd does, leaving mods held across subsequent pointer, scroll and zoom
+// events until HoldModifiers(0) or losing focus.
 func (t *Tester) HoldModifiers(mods Modifiers) {
-	t.send(platform.SurfaceEvent{Kind: platform.ModifiersChanged, Mods: platform.Modifiers(mods)})
+	t.mods = platform.Modifiers(mods)
+	t.send(platform.SurfaceEvent{Kind: platform.ModifiersChanged, Mods: t.mods})
 }
 
 // Key presses a key with modifiers.
@@ -1207,3 +1297,7 @@ func (t *Tester) Focused(s string) bool {
 	}
 	return false
 }
+
+func (h *headless) stackSurface() platform.StackSurface { return h.stack }
+
+func (h *headless) touchSurface() platform.TouchSurface { return h.touch }

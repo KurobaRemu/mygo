@@ -568,7 +568,7 @@ func (m *matches) starts(r *transition, e *node, rec *matchRec) bool {
 // morphs reports whether e moves the characters of its text from those
 // of the element of its Match, from (ContentTransition's Morph).
 func morphs(e, from *node) bool {
-	return e.kind == kindText && e.first == nil && e.contentSet && e.content.Morph && morphText != nil &&
+	return e.kind == kindText && e.first == nil && e.contentSet && e.content.Morph && morphFuncs.Load() != nil &&
 		from.kind == kindText && from.first == nil && from.tl != nil
 }
 
@@ -831,7 +831,9 @@ func (m *matches) morphFrom(r *transition, e *node, rec *matchRec, color Color, 
 			cr.k.value, cr.oldColor = 1-was.k.value, color
 		} else {
 			// From its characters as they showed, morphing.
-			snapMorph(was, rec.box.X, rec.box.Y, rec.box.X+tx, rec.box.Y+ty, color, cr)
+			if morph := morphFuncs.Load(); morph != nil {
+				morph.snap(was, rec.box.X, rec.box.Y, rec.box.X+tx, rec.box.Y+ty, color, cr)
+			}
 		}
 	}
 	headFor(&cr.k, 1, r.animation(), now)
@@ -1135,15 +1137,6 @@ func (m *matches) around(e *node) Point {
 		}
 	}
 	return Point{}
-}
-
-// snapTo returns where to place a box at pos, s pixels a DIP, so that it
-// sits on the pixels as one at rest does, and what is left of the way to
-// pos.
-func snapTo(pos, rest, s float32) (placed, left float32) {
-	d := (pos - rest) * s
-	left = (d - float32(math.Round(float64(d)))) / s
-	return pos - left, left
 }
 
 // paint paints the elements flying in layer over it, as move listed them,

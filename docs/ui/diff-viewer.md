@@ -41,8 +41,10 @@ go on as usual, the diff catching up with them once it arrives; an edit of
 `Old` starts the comparison again.
 
 An empty text has no lines, as `git diff` counts them: the side of a file
-added or deleted, or emptied, shows no line numbers, and its gutter selects
-no line and offers no button. A text's lines end at its final newline, as
+added or deleted, or emptied, shows no line, unless the diff is `Editable`,
+where typing starts on the one it shows, no line numbers, and its gutter
+selects no line and offers no button; the diff is as high as the other
+side's lines. A text's lines end at its final newline, as
 git's do: a diff that isn't `Editable` leaves out the empty line an editor
 starts after it, which no separator counts, while an editable one shows it,
 as typing there adds a line.
@@ -93,10 +95,17 @@ the final newline adds the empty line after it, where typing goes.
   show or collapse them all.
 - `Wrap` wraps long lines, rows of each side keeping their partners
   aligned; `FitContent` makes the viewer as high as its lines, as the
-  files of a review in a scroll view.
+  files of a review in a scroll view. The containers around it scroll it,
+  so its find bar and go to line bring their text into view through those
+  containers, and the bars stick to the top of the part of the diff those
+  containers show.
 - `KeepScrollbars` and `NoScrollbars` are those of the code editor: the
   scroll bar stays with the pointer away, so that a diff filling the
   window shows how far down it is, or goes, with its room.
+- `ScrollPastEnd` lets the lines scroll up until the last is at the top,
+  as the code editor's do unless `NoScrollPastEnd`, so that `GoToHunk` can
+  bring a change near the end to the middle of the view; it has no effect
+  with `FitContent`. Off, the view stops at the last line.
 - `Font`, `LineHeight`, `TabSize` and `Theme` are those of the code
   editor. Changes are tinted with the theme's `Added`, `Deleted` and
   `Modified` colors, mixed with the background in a perceptual color
@@ -123,7 +132,11 @@ keystroke. Cmd+F8 and Shift+Cmd+F8 go to the next and previous changes
 - `LineSelection` lets the numbers of lines be clicked, and dragged or
   Shift-clicked, to select lines, which `OnLineSelection` reports and
   `SelectedLines` and `SetSelectedLines` read and set, as a link to lines
-  of a review does.
+  of a review does. A drag selects from the line pressed to the one under
+  the pointer, on the side it started on, and scrolls the view while it is
+  held above or below it. `OnLineSelection` reports each change as the
+  drag goes; `DraggingLines` reports the drag, so that an app staging the
+  lines, say, acts once it is released.
 - `OnGutterButton` shows a + on the gutter of the line under the pointer,
   as to comment on it, and is called with the line when it is clicked.
 - `Annotations` leave room under lines for what `RenderAnnotation` builds
@@ -151,7 +164,11 @@ return the offset and the position of its newest caret, as the code
 editor's do, and `CurrentHunk` the change the caret is in, with `inside`
 true, or else the last before it, -1 before the first, as "2 of 5"
 counts them; `GoToHunk` moves that caret, so Next Change can step from
-it. `Run` runs a command in its editor as its key would, and `Find` opens
+it, and leaves the keyboard where it was: `Focus` gives it to the diff, to
+its active side, as the frame is next built, so that its caret shows and its
+keys work after a button or a menu item moved the caret. A button that
+`KeepFocus`es leaves the keyboard in the diff by itself, when it was there.
+`Run` runs a command in its editor as its key would, and `Find` opens
 its find bar on a query, as an app's menu items do where the menu takes
 the keys first:
 
@@ -194,8 +211,10 @@ ui.Row(c).Fill().Children(func() {
 		scale = float64(r.H) / max(d.LineTop(editor.DiffNew, d.New.LineCount()), 1)
 		at := func(y float64) float32 { return r.Y + float32(y*scale) }
 		for _, h := range d.Hunks() {
-			top := at(d.LineTop(editor.DiffNew, h.NewStart))
-			bottom := at(d.LineTop(editor.DiffNew, max(h.NewEnd, h.NewStart+1)))
+			// A change's rows on both sides: in a unified view, its deleted
+			// lines above its new ones, as a file deleted is all deleted lines.
+			top := at(min(d.LineTop(editor.DiffOld, h.OldStart), d.LineTop(editor.DiffNew, h.NewStart)))
+			bottom := at(max(d.LineTop(editor.DiffOld, h.OldEnd), d.LineTop(editor.DiffNew, h.NewEnd)))
 			p.Fill(ui.Rect{X: r.X, Y: top, W: r.W, H: max(bottom-top, 2)}, app.changeColor, 0)
 		}
 		view := ui.Rect{X: r.X, Y: at(d.ScrollY()), W: r.W, H: float32(d.ViewportHeight() * scale)}

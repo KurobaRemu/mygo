@@ -86,6 +86,9 @@ type Application struct {
 	onWillQuit        listeners[func(*QuitEvent)]
 	onQuitCanceled    listeners[func()]
 	onQuit            listeners[func()]
+	onMemoryWarning   listeners[func()]
+	saveState         func() []byte
+	keepingState      bool
 	onActivate        listeners[func(bool)]
 	onDidBecomeActive listeners[func()]
 	onDidResignActive listeners[func()]
@@ -114,6 +117,7 @@ func (a *Application) Run() error {
 	if out := os.Getenv("MYGO_GENERATE"); out != "" {
 		return writeClient(out)
 	}
+	takeDevMarker()
 	if !isMainThread() {
 		return errors.New("mygo: App.Run must be called from the main goroutine")
 	}
@@ -124,6 +128,7 @@ func (a *Application) Run() error {
 	}
 	a.running = true
 	a.mu.Unlock()
+	logCrashes()
 	go cleanUpdateLeftovers()
 
 	b := backend()
@@ -605,6 +610,32 @@ func (a *Application) OnQuitCanceled(fn func()) (off func()) {
 // last hook, and must finish its work synchronously.
 func (a *Application) OnQuit(fn func()) (off func()) { return a.onQuit.add(fn, false) }
 
+// OnSaveState has fn give what the app needs to come back as it was, called on
+// the main thread as a phone's app goes to the background, where the system may
+// end it without a word. The next launch finds it in RestoredState. Keep it
+// small: it is written before the app may do no more. Desktops never call it,
+// but under mygo dev, which restarts the app as the code changes: it is called
+// every second there, for the app to come back as it was on every platform.
+func (a *Application) OnSaveState(fn func() []byte) {
+	a.saveState = fn
+	a.keepStateInDevelopment()
+}
+
+// RestoredState returns what OnSaveState gave as the app went to the background,
+// if the system ended it there. Android tells when the user meant to leave, which
+// gives nil. iOS doesn't say by the time the app starts: an app the user force-quit
+// from the background gets it too. An end while the app is on screen, as a crash,
+// gives nil.
+func (a *Application) RestoredState() []byte { return restoredState() }
+
+// OnMemoryWarning is called on the main thread when the system is short of
+// memory: let go of what can be made again, as caches. Phones end apps that
+// keep too much; desktops do not report it. Native UI drops its own caches
+// after these listeners ran, and the garbage collector returns what it can.
+func (a *Application) OnMemoryWarning(fn func()) (off func()) {
+	return a.onMemoryWarning.add(fn, false)
+}
+
 // OnActivate is called when the application is re-activated, for example by
 // clicking its Dock icon (macOS). Apps usually open a window when
 // hasVisibleWindows is false.
@@ -672,7 +703,7 @@ func (a *Application) ClearBrowsingData() error {
 }
 
 // Dock controls the application's Dock icon (macOS). Its methods do
-// nothing on other platforms.
+// nothing on other platforms, but SetBadge.
 type Dock struct {
 	mu   sync.Mutex
 	menu *Menu
@@ -700,9 +731,14 @@ func (d *Dock) Menu() *Menu {
 	return d.menu
 }
 
-// SetBadge shows text on the Dock icon; "" clears it.
+// SetBadge shows text on the Dock icon; "" clears it. Windows shows it on
+// the taskbar buttons of the app's windows, a number past 99 as 99+, and
+// Linux on the launcher entry where the dock supports it.
 func (d *Dock) SetBadge(text string) {
 	needsApp("App.Dock.SetBadge")
+	if text != "" {
+		linkBadges()
+	}
 	onMain(func() { backend().App().SetBadge(text) })
 }
 
@@ -725,7 +761,8 @@ func (d *Dock) CancelBounce(id int) {
 	onMain(func() { backend().App().CancelBounce(id) })
 }
 
-// SetIcon replaces the Dock icon with a PNG image.
+// SetIcon replaces the Dock icon with a PNG image, which it keeps while
+// the activation policy changes; nil restores the app's own icon.
 func (d *Dock) SetIcon(png []byte) error {
 	needsApp("App.Dock.SetIcon")
 	return onMainValue(func() error { return backend().App().SetDockIcon(png) })
@@ -785,9 +822,18 @@ func (appHandler) ThemeChanged() {
 	// media queries do not tell them.
 	sendPreferences()
 }
-func (appHandler) DisplaysChanged()              { Screen.changed() }
-func (appHandler) LocaleChanged()                { App.localeChangedFromSystem() }
-func (appHandler) PowerEvent(event string)       { Power.event(event) }
+func (appHandler) MemoryWarning()   { fire(&App.onMemoryWarning) }
+func (appHandler) DisplaysChanged() { Screen.changed() }
+func (appHandler) LocaleChanged()   { App.localeChangedFromSystem() }
+func (appHandler) PowerEvent(event string) {
+	switch event {
+	case "suspend":
+		App.writeState()
+	case "resume":
+		forgetKeptState()
+	}
+	Power.event(event)
+}
 func (appHandler) HotkeyPressed(id int)          { GlobalShortcut.pressed(id) }
 func (appHandler) NotificationClicked(id string) { notificationClicked(id) }
 

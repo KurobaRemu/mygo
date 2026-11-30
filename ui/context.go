@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"github.com/egoist/mygo/internal/platform"
 	"hash/maphash"
 	"reflect"
 	"time"
@@ -69,6 +70,7 @@ type context struct {
 	// and dividers those drawing lines between their children.
 	transitions []transitionUse
 	dividers    []dividers
+	splits      []splitBuild
 	// childExits are the Exits that elements gave their children going
 	// in this frame (ChildExit).
 	childExits []childExit
@@ -140,6 +142,8 @@ func (c *context) reset(now time.Time, w, h float32) {
 	c.sortedUses = c.sortedUses[:0]
 	clear(c.dividers)
 	c.dividers = c.dividers[:0]
+	clear(c.splits)
+	c.splits = c.splits[:0]
 	clear(c.childExits)
 	c.childExits = c.childExits[:0]
 	c.router, c.routers, c.inert = nil, 0, false
@@ -222,6 +226,7 @@ func (c *context) overlayRoot() *node {
 		o.flags = flagAbsolute | flagPassThrough
 		o.dir = c.root.dir
 		o.inset = [4]length{px(0), px(0), px(0), px(0)}
+		o.insetSet = true
 		o.depth = 1
 		o.st = c.rt.stateFor(o.id)
 		c.overlay = o
@@ -272,6 +277,9 @@ func (c *context) rekey(e *node, k any) {
 	}
 	id := keyedID(parent, k)
 	rt := c.rt
+	if e.stateRead {
+		rt.lateKey(id, k)
+	}
 	if id != e.id {
 		rt.unlook(e.st)
 	}
@@ -419,6 +427,23 @@ func (e *node) theme() *Theme {
 // Size returns the size of the window's content in DIPs.
 func (c *context) Size() (width, height float32) { return c.w, c.h }
 
+// SafeArea returns how far in from each edge of the window what the system
+// draws covers it, in DIPs: a phone's bars, its cutout and the keyboard. The
+// window's root keeps its content inside them; what draws in the Overlay, as
+// a sheet, or under them, reads them here.
+func (c *context) SafeArea() (top, right, bottom, left float32) {
+	h, ok := c.rt.host.(interface{ insets() platform.Insets })
+	if !ok {
+		return 0, 0, 0, 0
+	}
+	in := h.insets()
+	z := float32(1)
+	if c.rt.zoomed() {
+		z = c.rt.contentZoom
+	}
+	return float32(in.Top) / z, float32(in.Right) / z, float32(in.Bottom) / z, float32(in.Left) / z
+}
+
 // TitleBar is the room the window controls take at the top of a window
 // with a hidden title bar, in DIPs: they sit in a band of Height along the
 // top edge, Left wide from the left edge and Right wide from the right,
@@ -508,7 +533,10 @@ func (c *context) Invalidate() { c.rt.host.invalidate() }
 // it, for something moving. Call it in every frame while it moves. A
 // drawing that moves while the layout stays asks with
 // Painter.AnimationFrame instead, whose frames do not build the view.
-func (c *context) AnimationFrame() { c.rt.animating = true }
+func (c *context) AnimationFrame() {
+	c.rt.animating = true
+	c.rt.frameAhead()
+}
 
 // DisableAnimations makes the values that animate in this frame
 // (AnimateTo, Animate, Spring), the element transitions and the pages of
@@ -644,6 +672,7 @@ func (c *context) ShortcutRepeated() bool { return c.rt.shortcutRepeat }
 // closed, and Close's error is ignored. Keep a value the element must not
 // close, as one the app shares, in the app's state.
 func coreLocal[T any](e *node, key any, init func() T) *T {
+	e.markStateRead()
 	v, made := keepLocal(e.st, key, init)
 	if made {
 		closeWithState(e.st, v)
@@ -665,6 +694,9 @@ func keepLocal[T any](st *state, key any, init func() T) (v *T, made bool) {
 	}
 	v = new(T)
 	*v = init()
+	if restoreLocal != nil {
+		restoreLocal(st, key, v)
+	}
 	st.locals[key] = v
 	return v, true
 }
@@ -693,6 +725,9 @@ type state struct {
 	// invisible tells that the element showed nothing in the last frame,
 	// wherever it was: invisible, inert or hidden (InViewMargin).
 	invisible bool
+	// truncated tells that MaxLines or SingleLine cut the element's text
+	// in the last frame, or text inside it (Truncated).
+	truncated bool
 	// view is what InView and its kin read, once an element asks for it
 	// (watchView), for the frame that rebuilds the view when it changes.
 	view *viewWatch
@@ -747,6 +782,10 @@ type state struct {
 	// handleDoubleClick tells that the element, a DragWindow handle,
 	// takes its double click (WindowDoubleClicked).
 	handleDoubleClick bool
+	// passClick tells that the element, an EditableText outside a list,
+	// leaves the first click of a series to the interactive element
+	// around it, and takes the second, which makes its double click.
+	passClick bool
 	// activeDescendant is the element that has the keyboard focus while
 	// this one does (ActiveDescendant), 0 for none.
 	activeDescendant uint64
@@ -835,8 +874,21 @@ type state struct {
 	// scrollX and scrollY are float64, as the content a List scrolls
 	// may be taller than float32 counts to a fraction of a DIP.
 	scrollX, scrollY float64
-	contentW         float64
-	contentH         float64
+	// A finger past the content's ends: how far the content shows past
+	// them across and down (the sign says which end), how far the finger
+	// went, how fast it springs back, and until when its indicator shows.
+	over, overRaw, overV [2]float32
+	barsUntil            time.Time
+	// refresh is the pull to refresh of the container (PullToRefresh).
+	refresh      *RefreshState
+	refreshFired bool
+	// longPress says the element asks for long presses (LongPressed), and
+	// longPressed that a finger held it since the last frame.
+	longPress, longPressed bool
+	// fingersFrame is the frame that last asked for longPress or refresh.
+	fingersFrame uint64
+	contentW     float64
+	contentH     float64
 	// barInset is the element's ScrollbarInsets, and barStyle how its
 	// scroll bars look, its ScrollbarStyle with the theme's zero fields
 	// filled in.
@@ -931,6 +983,9 @@ type state struct {
 	caret       Rect
 	takesText   bool
 	noIME       bool
+	// traits describe the element's text to on-screen keyboards, as this
+	// frame set them.
+	traits platform.TextTraits
 	// copyData is what a Selectable container's selection copies as
 	// (CopyData).
 	copyData func(parts []SelectedText) transfer.Data
@@ -972,6 +1027,10 @@ func (rt *engine) lookState(id uint64) (s *state, built bool) {
 			s = &state{id: id, born: rt.frame}
 		}
 		rt.states[id] = s
+		if restoreElement != nil {
+			s.rt = rt
+			restoreElement(rt, s)
+		}
 	} else {
 		built = s.seen == rt.frame && s.pass == rt.pass
 	}

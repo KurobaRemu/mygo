@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -115,6 +116,8 @@ type Config struct {
 	MacOS   MacOS    `json:"macos"`
 	Windows Windows  `json:"windows"`
 	Linux   Linux    `json:"linux"`
+	IOS     IOS      `json:"ios"`
+	Android Android  `json:"android"`
 
 	root string
 	file string // the configuration file, "" without one
@@ -210,6 +213,17 @@ type MacOS struct {
 	// ad hoc: the app runs on the Mac that built it, but Gatekeeper blocks
 	// it on others.
 	SigningIdentity string `json:"signingIdentity"`
+	// SignCommand signs the app bundle instead of codesign, with %1
+	// standing for its path, on any system, e.g. with rcodesign on Linux:
+	//   "scripts/sign-macos.sh %1"
+	// `mygo build` runs it where it would run codesign, once the bundle
+	// holds everything, provisioning profile included, and before the disk
+	// image and the update files take it; a failing command fails the
+	// build. It signs the whole bundle, the code among its resources
+	// included, with the entitlements it chooses, and may notarize and
+	// staple it. SigningIdentity still signs the disk image, which only
+	// macOS makes, and `mygo dev` still signs with codesign.
+	SignCommand string `json:"signCommand"`
 	// Entitlements is a plist of entitlements to sign the app with.
 	Entitlements string `json:"entitlements"`
 	// ProvisioningProfile is embedded as Contents/embedded.provisionprofile
@@ -233,6 +247,152 @@ type MacOS struct {
 	// notary service and staples the tickets to both. It needs a Developer
 	// ID signing identity.
 	Notarize *Notarize `json:"notarize"`
+	// Extensions are app extensions built apart, as a share extension built
+	// with Xcode, which the app carries in Contents/PlugIns, each signed
+	// with the app's identity before the app, keeping its entitlements.
+	// mygo dev leaves them out.
+	Extensions []MacOSExtension `json:"extensions"`
+}
+
+// MacOSExtension is a prebuilt app extension of the macOS app.
+type MacOSExtension struct {
+	// Path is the .appex, signed with its own entitlements, which hold the
+	// App Sandbox: macOS loads an app extension only in it. Its identifier
+	// starts with the app's and a dot, as com.example.app.share.
+	Path string `json:"path"`
+}
+
+// IOS configures the iOS app (mygo build -platform ios, ios/simulator).
+type IOS struct {
+	// MinimumSystemVersion is the oldest iOS version supported (default
+	// "17.0").
+	MinimumSystemVersion string `json:"minimumSystemVersion"`
+	// Team is the ID of the Apple developer team that signs the app for
+	// devices, as Xcode's Signing & Capabilities shows it.
+	Team string `json:"team"`
+	// ProvisioningProfile is the profile to sign with: its name, UUID or
+	// the path of a .mobileprovision (default: the installed profile that
+	// best fits the identifier and the distribution).
+	ProvisioningProfile string `json:"provisioningProfile"`
+	// Distribution is what the build is for: "app-store" (default, and
+	// TestFlight), "ad-hoc", "development" or "enterprise".
+	Distribution string `json:"distribution"`
+	// MultipleWindows lets WindowOptions.OwnScene open windows of the system's
+	// own on iPad, beside each other (default: the app has one).
+	MultipleWindows bool `json:"multipleWindows"`
+	// BuildNumber is CFBundleVersion, which must grow with every upload of
+	// a version (default: the version).
+	BuildNumber string `json:"buildNumber"`
+	// Orientations are those the app turns to on iPhones: "portrait" and
+	// "landscape" (default both). iPads take every one.
+	Orientations []string `json:"orientations"`
+	// InfoPlist holds extra keys for the app's Info.plist, which replace
+	// MyGo's own, e.g. the usage descriptions of what the app asks for:
+	//   "NSCameraUsageDescription": "Scan documents with the camera."
+	InfoPlist map[string]any `json:"infoPlist"`
+	// AssociatedDomains are the hosts of the app's universal links, which
+	// reach mygo.App.OnOpenURL: "example.com" signs the app with the
+	// entitlement applinks:example.com, and a value with its own service, as
+	// "webcredentials:example.com", stays as it is. The provisioning profile
+	// needs the capability Associated Domains, and each host an
+	// apple-app-site-association file.
+	AssociatedDomains []string `json:"associatedDomains"`
+	// LaunchScreen is what the system shows while the app starts (default:
+	// the system background).
+	LaunchScreen *IOSLaunchScreen `json:"launchScreen"`
+	// BackgroundModes are the app's UIBackgroundModes, as "audio", "fetch"
+	// or "remote-notification", with those its plugins ask for.
+	BackgroundModes []string `json:"backgroundModes"`
+	// Extensions are app extensions built apart, as a Network Extension's
+	// packet tunnel built with Xcode, which the app carries in PlugIns/,
+	// each signed with its own provisioning profile before the app.
+	Extensions []IOSExtension `json:"extensions"`
+}
+
+// IOSExtension is a prebuilt app extension of the iOS app.
+type IOSExtension struct {
+	// Path is the .appex, whose identifier starts with the app's and a
+	// dot, as com.example.app.tunnel.
+	Path string `json:"path"`
+	// ProvisioningProfile is the profile to sign it with for
+	// ios.distribution: its name, UUID or the path of a .mobileprovision
+	// (default: the installed profile that best fits its identifier and the
+	// distribution, with the app's certificate).
+	ProvisioningProfile string `json:"provisioningProfile"`
+}
+
+// IOSLaunchScreen is the app's launch screen, which has no storyboard: a
+// UILaunchScreen in Info.plist that names a color and an image of the app's
+// asset catalog.
+type IOSLaunchScreen struct {
+	// Background is its color, as "#102030".
+	Background string `json:"background"`
+	// Image is a PNG shown centered, at the size of a 3x screen: a logo of
+	// 600x600 pixels takes 200x200 points.
+	Image string `json:"image"`
+}
+
+// Android configures the Android app (mygo build -platform android).
+type Android struct {
+	// Identifier is the Android app's package, in place of the identifier
+	// (default: the identifier): for an app whose package was settled
+	// before, as one moving to MyGo that must update the app it replaces.
+	// Android builds, their development app ("<identifier>.dev") and
+	// Google Play's uploads use it; the other platforms the identifier.
+	Identifier string `json:"identifier"`
+	// MinSdk is the oldest Android API level supported (default 26,
+	// Android 8.0).
+	MinSdk int `json:"minSdk"`
+	// VersionCode is the integer version Google Play orders uploads by
+	// (default: from the version, major×10000 + minor×100 + patch).
+	VersionCode int `json:"versionCode"`
+	// Permissions are those the manifest declares, in addition to INTERNET,
+	// as "android.permission.CAMERA" or just "CAMERA".
+	Permissions []string `json:"permissions"`
+	// Keystore is the keystore of the upload key that signs release
+	// builds, KeyAlias the key's alias in it; their passwords come from
+	// MYGO_ANDROID_KEYSTORE_PASSWORD and MYGO_ANDROID_KEY_PASSWORD
+	// (default: the latter the former). Without a keystore, builds are
+	// signed with the debug key.
+	Keystore string `json:"keystore"`
+	KeyAlias string `json:"keyAlias"`
+	// AppLinks are the hosts of the app's https deep links, verified by
+	// Android (android:autoVerify), which reach mygo.App.OnOpenURL: each
+	// serves /.well-known/assetlinks.json naming the app. "*.example.com"
+	// takes its subdomains.
+	AppLinks []string `json:"appLinks"`
+	// AdaptiveIcon is the launcher icon of Android 8.0 and later, which the
+	// launcher masks and moves. Without it, launchers show icon as it is.
+	AdaptiveIcon *AndroidAdaptiveIcon `json:"adaptiveIcon"`
+	// Splash is the color of the screen the system shows while the app
+	// starts, as "#102030" (default: the theme's).
+	Splash string `json:"splash"`
+	// ExtractNativeLibs has the installer extract the app's native
+	// libraries to nativeLibraryDir, the one place an app may exec its own
+	// files from: for an executable that ships as lib<name>.so in a native
+	// module's jniLibs. By default they stay in the APK, uncompressed, and
+	// are loaded from it.
+	ExtractNativeLibs bool `json:"extractNativeLibs"`
+	// ABIs are those the app is built for, as "arm64", "arm" or "amd64"
+	// (or "arm64-v8a", "armeabi-v7a", "x86_64"): for an app whose native
+	// modules ship prebuilt libraries for some only, such as an executable
+	// it runs. The APK then carries no library of another ABI. Default:
+	// all three.
+	ABIs []string `json:"abis"`
+	// V1Signing signs the APK with the JAR signature (v1) as well as the
+	// newer schemes. Android does not need it from 7.0, so the build leaves
+	// it out from minSdk 24, but some phones' installers still refuse an
+	// APK without it.
+	V1Signing bool `json:"v1Signing"`
+}
+
+// AndroidAdaptiveIcon is an icon of two layers.
+type AndroidAdaptiveIcon struct {
+	// Foreground is a square PNG, ideally 432x432 or more, with transparency
+	// around what it shows: launchers crop to the middle 72/108 of it.
+	Foreground string `json:"foreground"`
+	// Background is the color under it, as "#102030".
+	Background string `json:"background"`
 }
 
 // Notarize holds notarytool credentials stored in the keychain with
@@ -272,10 +432,20 @@ func loadConfig(root string) (*Config, error) {
 
 // readConfig returns the configuration of the project in root as JSON, and
 // the file it comes from: mygo.json, or mygo.config.ts, which a JavaScript
-// runtime evaluates. Without either it returns nothing.
+// runtime evaluates. Without either it returns nothing. A configuration
+// that cannot be looked at is not one that is not there: carrying on would
+// build an app the project did not configure, so the failure is said.
 func readConfig(root string) (data []byte, file string, err error) {
 	jsonFile, tsFile := filepath.Join(root, jsonConfig), filepath.Join(root, tsConfig)
-	switch hasJSON, hasTS := fileExists(jsonFile), fileExists(tsFile); {
+	_, jsonErr := os.Stat(jsonFile)
+	if jsonErr != nil && !os.IsNotExist(jsonErr) {
+		return nil, jsonFile, fmt.Errorf("looking for a configuration: %w", jsonErr)
+	}
+	_, tsErr := os.Stat(tsFile)
+	if tsErr != nil && !os.IsNotExist(tsErr) {
+		return nil, tsFile, fmt.Errorf("looking for a configuration: %w", tsErr)
+	}
+	switch hasJSON, hasTS := jsonErr == nil, tsErr == nil; {
 	case hasJSON && hasTS:
 		return nil, "", fmt.Errorf("%s configures the project too; keep one of them", jsonConfig)
 	case hasTS:
@@ -286,6 +456,23 @@ func readConfig(root string) (data []byte, file string, err error) {
 		return data, jsonFile, err
 	}
 	return nil, "", nil
+}
+
+// setVersion makes v the app's version, in place of mygo.json's (mygo build
+// -version): a release's tag, whose prefix is dropped, updates.tagPrefix or
+// else a leading v.
+func (c *Config) setVersion(v string) error {
+	v = strings.TrimSpace(v)
+	prefix := "v"
+	if c.Updates != nil && c.Updates.TagPrefix != "" {
+		prefix = c.Updates.TagPrefix
+	}
+	v = strings.TrimPrefix(v, prefix)
+	if v == "" || strings.ContainsFunc(v, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '/' || r == '\\' }) {
+		return fmt.Errorf("-version %q is not a version", v)
+	}
+	c.Version = v
+	return c.validate()
 }
 
 func (c *Config) validate() error {
@@ -319,6 +506,17 @@ func (c *Config) validate() error {
 		if name == "" || file == "" {
 			return fmt.Errorf("macos.helperEntitlements maps the path of code among the resources to a property list of entitlements, not %q to %q", name, file)
 		}
+	}
+	extensions := map[string]bool{}
+	for i, e := range c.MacOS.Extensions {
+		if !strings.HasSuffix(strings.TrimRight(e.Path, `/\`), ".appex") {
+			return fmt.Errorf("macos.extensions[%d].path: %q is not an app extension, as build/ShareExtension.appex", i, e.Path)
+		}
+		name := filepath.Base(e.Path)
+		if extensions[name] {
+			return fmt.Errorf("macos.extensions[%d].path: another extension is %s, which Contents/PlugIns holds one of", i, name)
+		}
+		extensions[name] = true
 	}
 	if c.Windows.Certificate != "" && c.Windows.SignCommand != "" {
 		return errors.New("windows.certificate and windows.signCommand exclude each other")
@@ -375,6 +573,9 @@ func (c *Config) validate() error {
 			return fmt.Errorf("i18n.dir %q is not a directory of the project: the catalogs are a Go package of their own, as locales", c.I18n.Dir)
 		}
 	}
+	if err := c.validateMobile(); err != nil {
+		return err
+	}
 	if c.DevURL != "" {
 		if u, err := url.Parse(c.DevURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("devUrl %q is not an http(s) URL", c.DevURL)
@@ -383,12 +584,115 @@ func (c *Config) validate() error {
 	return nil
 }
 
+// validateMobile checks the sections of phones, which say what the stores
+// and the systems would refuse only much later.
+func (c *Config) validateMobile() error {
+	for _, d := range c.IOS.AssociatedDomains {
+		// A value with a service keeps it; its host may name a mode, as
+		// applinks:example.com?mode=developer.
+		host := d
+		if _, after, ok := strings.Cut(d, ":"); ok {
+			host, _, _ = strings.Cut(after, "?")
+		}
+		if !hostRe.MatchString(host) {
+			return fmt.Errorf("ios.associatedDomains: %q is not a host, as example.com or applinks:example.com", d)
+		}
+	}
+	if l := c.IOS.LaunchScreen; l != nil {
+		if l.Background == "" && l.Image == "" {
+			return errors.New("ios.launchScreen needs a background or an image")
+		}
+		if l.Background != "" {
+			if _, err := parseHexColor(l.Background); err != nil {
+				return fmt.Errorf("ios.launchScreen.background: %w", err)
+			}
+		}
+	}
+	for _, m := range c.IOS.BackgroundModes {
+		if m == "" || strings.ContainsFunc(m, unicode.IsSpace) {
+			return fmt.Errorf("ios.backgroundModes: %q is not a mode, as audio or fetch", m)
+		}
+	}
+	names := map[string]bool{}
+	for i, e := range c.IOS.Extensions {
+		if !strings.HasSuffix(strings.TrimRight(e.Path, `/\`), ".appex") {
+			return fmt.Errorf("ios.extensions[%d].path: %q is not an app extension, as build/PacketTunnel.appex", i, e.Path)
+		}
+		name := filepath.Base(e.Path)
+		if names[name] {
+			return fmt.Errorf("ios.extensions[%d].path: another extension is %s, which PlugIns/ holds one of", i, name)
+		}
+		names[name] = true
+	}
+	for _, h := range c.Android.AppLinks {
+		if !hostRe.MatchString(h) {
+			return fmt.Errorf("android.appLinks: %q is not a host, as example.com or *.example.com, without https://", h)
+		}
+	}
+	if a := c.Android.AdaptiveIcon; a != nil {
+		if a.Foreground == "" {
+			return errors.New("android.adaptiveIcon needs a foreground")
+		}
+		if _, err := parseHexColor(a.Background); err != nil {
+			return fmt.Errorf("android.adaptiveIcon.background: %w", err)
+		}
+	}
+	if id := c.Android.Identifier; id != "" && !packageRe.MatchString(id) {
+		return fmt.Errorf("android.identifier: %q is not a package, as com.example.app (two or more names of letters, digits and _, each starting with a letter)", id)
+	}
+	if c.Android.Splash != "" {
+		if _, err := parseHexColor(c.Android.Splash); err != nil {
+			return fmt.Errorf("android.splash: %w", err)
+		}
+	}
+	for _, a := range c.Android.ABIs {
+		if androidABI(a) == "" {
+			return fmt.Errorf("android.abis: %q is not an ABI, as arm64, arm or amd64", a)
+		}
+	}
+	return nil
+}
+
+// parseHexColor reads a color as "#rgb" or "#rrggbb".
+func parseHexColor(s string) ([3]uint8, error) {
+	hex, ok := strings.CutPrefix(s, "#")
+	if ok && len(hex) == 3 {
+		hex = string([]byte{hex[0], hex[0], hex[1], hex[1], hex[2], hex[2]})
+	}
+	var out [3]uint8
+	if !ok || len(hex) != 6 {
+		return out, fmt.Errorf("%q is not a color, as #102030", s)
+	}
+	for i := range out {
+		v, err := strconv.ParseUint(hex[i*2:i*2+2], 16, 8)
+		if err != nil {
+			return out, fmt.Errorf("%q is not a color, as #102030", s)
+		}
+		out[i] = uint8(v)
+	}
+	return out, nil
+}
+
 var (
+	hostRe   = regexp.MustCompile(`^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*$`)
 	nonIdent = regexp.MustCompile(`[^a-zA-Z0-9]+`)
 	slugRe   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	schemeRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*$`)
 	extRe    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_+-]*$`)
+	// packageRe matches an Android package, as Android's build takes it.
+	packageRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$`)
 )
+
+// forAndroid is the configuration of the Android app: its identifier is
+// android.identifier, when it is set.
+func (c *Config) forAndroid() *Config {
+	if c.Android.Identifier == "" {
+		return c
+	}
+	d := *c
+	d.Identifier = c.Android.Identifier
+	return &d
+}
 
 func (c *Config) applyDefaults() {
 	if c.Name == "" {
@@ -418,6 +722,15 @@ func (c *Config) applyDefaults() {
 	}
 	if c.MacOS.SigningIdentity == "" {
 		c.MacOS.SigningIdentity = "-"
+	}
+	if c.IOS.MinimumSystemVersion == "" {
+		c.IOS.MinimumSystemVersion = "17.0"
+	}
+	if c.IOS.Distribution == "" {
+		c.IOS.Distribution = "app-store"
+	}
+	if c.Android.MinSdk == 0 {
+		c.Android.MinSdk = 26
 	}
 	if c.MacOS.DMGTitle == "" {
 		c.MacOS.DMGTitle = c.Name

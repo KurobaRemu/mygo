@@ -107,6 +107,13 @@ var ct struct {
 	weightTrait           uintptr
 	symbolicTrait         uintptr
 	srgbName              uintptr
+	fontCopyVariationAxes func(font uintptr) uintptr
+	fontCopyVariation     func(font uintptr) uintptr
+	descriptorVariation   func(desc, identifier uintptr, value float64) uintptr
+	variationAxisID       uintptr
+	variationAxisMin      uintptr
+	variationAxisMax      uintptr
+	variationAxisDefault  uintptr
 	fontWithDescriptor    func(desc uintptr, size float64, matrix uintptr) uintptr
 	uiFontForLanguage     func(typ uint32, size float64, language uintptr) uintptr
 	fontWithTraits        func(font uintptr, size float64, matrix uintptr, value, mask uint32) uintptr
@@ -214,7 +221,9 @@ func loadCoreText() error {
 	text := lib("/System/Library/Frameworks/CoreText.framework/CoreText")
 	cg := lib("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
 	objcLib := lib("/usr/lib/libobjc.A.dylib")
-	lib("/System/Library/Frameworks/AppKit.framework/AppKit") // NSFont
+	if runtime.GOOS != "ios" {
+		lib("/System/Library/Frameworks/AppKit.framework/AppKit") // NSFont
+	}
 	if len(missing) > 0 {
 		return fmt.Errorf("cannot load %s", strings.Join(missing, ", "))
 	}
@@ -246,6 +255,13 @@ func loadCoreText() error {
 	ct.traitsAttribute = value(text, "kCTFontTraitsAttribute")
 	ct.weightTrait = value(text, "kCTFontWeightTrait")
 	ct.symbolicTrait = value(text, "kCTFontSymbolicTrait")
+	bind(text, &ct.fontCopyVariationAxes, "CTFontCopyVariationAxes")
+	bind(text, &ct.fontCopyVariation, "CTFontCopyVariation")
+	bind(text, &ct.descriptorVariation, "CTFontDescriptorCreateCopyWithVariation")
+	ct.variationAxisID = value(text, "kCTFontVariationAxisIdentifierKey")
+	ct.variationAxisMin = value(text, "kCTFontVariationAxisMinimumValueKey")
+	ct.variationAxisMax = value(text, "kCTFontVariationAxisMaximumValueKey")
+	ct.variationAxisDefault = value(text, "kCTFontVariationAxisDefaultValueKey")
 	bind(text, &ct.fontWithDescriptor, "CTFontCreateWithFontDescriptor")
 	bind(text, &ct.availableFamilyNames, "CTFontManagerCopyAvailableFontFamilyNames")
 	bind(text, &ct.uiFontForLanguage, "CTFontCreateUIFontForLanguage")
@@ -413,6 +429,8 @@ type coreText struct {
 	// oblique maps an upright Font to its synthetic italic variant. Both
 	// are retained by fonts, and have distinct glyph/outline cache keys.
 	oblique map[*Font]*Font
+	// delegates size the inline objects of the text being laid out.
+	delegates delegates
 	// italic names an attribute that marks the runes of italic spans in a
 	// text that is not italic, owned, so that Core Text ends a run where
 	// italics start or stop even when both sides are in one font, as a
@@ -509,7 +527,8 @@ func newCoreText() (*coreText, error) {
 	if e.srgb == 0 {
 		e.srgb = ct.colorSpaceDeviceRGB()
 	}
-	e.smooth = fontSmoothing()
+	// iOS smooths no text: it draws glyphs as Core Graphics does.
+	e.smooth = runtime.GOOS != "ios" && fontSmoothing()
 	return e, nil
 }
 
@@ -603,6 +622,14 @@ func (e *coreText) systemFont(size float32, weight int, italic, mono bool) uintp
 			font = e.named("Menlo", size, weight, false)
 		} else {
 			font = ct.uiFontForLanguage(ctFontUIFontSystem, float64(size), 0)
+			// iOS has no NSFont: the weight goes in the system font's
+			// descriptor, as UIFont's systemFontOfSize:weight: does.
+			if runtime.GOOS == "ios" && font != 0 && weight != 400 {
+				if f := e.weighted(font, size, weight); f != 0 {
+					ct.release(font)
+					font = f
+				}
+			}
 		}
 	}
 	if font != 0 && italic {
@@ -612,6 +639,24 @@ func (e *coreText) systemFont(size float32, weight int, italic, mono bool) uintp
 		}
 	}
 	return font
+}
+
+// weighted returns font at a weight, owned, or 0: a copy of it with the
+// weight trait in its descriptor, which picks the system font's face of
+// that weight.
+func (e *coreText) weighted(font uintptr, size float32, weight int) uintptr {
+	w := cfFloat(nsWeight(weight))
+	defer ct.release(w)
+	traits := cfDictionary([]uintptr{ct.weightTrait}, []uintptr{w})
+	defer ct.release(traits)
+	attrs := cfDictionary([]uintptr{ct.traitsAttribute}, []uintptr{traits})
+	defer ct.release(attrs)
+	desc := ct.descriptorWithAttrs(attrs)
+	if desc == 0 {
+		return 0
+	}
+	defer ct.release(desc)
+	return ct.fontWithAttrs(font, float64(size), 0, desc)
 }
 
 // named returns a font of a family the system has, owned, or 0.
@@ -800,7 +845,7 @@ func (e *coreText) styleSpans(attributed uintptr, style Style, spans []Span, tex
 			objects += max(min(sp.End, len(text))-start, 0)
 		}
 	}
-	runDelegates.reset(objects)
+	e.delegates.reset(objects)
 	objects = 0
 	from := 0
 	for _, sp := range spans {
@@ -815,8 +860,8 @@ func (e *coreText) styleSpans(attributed uintptr, style Style, spans []Span, tex
 			// Each rune is an object of its own: a run Core Text sizes by
 			// its delegate.
 			for k := start; k < to; k++ {
-				if d := runDelegates.delegate(objects, sp.ObjectWidth, sp.ObjectHeight, sp.ObjectDescent); d != 0 {
-					ct.attributedSet(styled, cfRange{at[k], at[k+1] - at[k]}, runDelegates.attribute, d)
+				if d := e.delegates.delegate(objects, sp.ObjectWidth, sp.ObjectHeight, sp.ObjectDescent); d != 0 {
+					ct.attributedSet(styled, cfRange{at[k], at[k+1] - at[k]}, runDelegate.attribute, d)
 					ct.release(d)
 				}
 				objects++
@@ -889,7 +934,53 @@ func withFeatures(font uintptr, fs []feature) uintptr {
 // registeredFont returns the font of the face of a registered family that
 // best matches a style, owned.
 func registeredFont(faces []registeredFace, style Style) uintptr {
-	return ct.fontWithDescriptor(registeredDesc(faces, style), float64(style.FontSize()), 0)
+	desc := registeredDesc(faces, style)
+	font := ct.fontWithDescriptor(desc, float64(style.FontSize()), 0)
+	if font == 0 {
+		return 0
+	}
+	axes := ct.fontCopyVariationAxes(font)
+	if axes == 0 {
+		return font
+	}
+	defer ct.release(axes)
+	identifier, weight := registeredWeightVariation(axes, style.weight())
+	if identifier == 0 {
+		return font
+	}
+	// Named instances approximate CSS weights. Set only wght, preserving
+	// the selected face's italic and other variation coordinates.
+	variable := ct.descriptorVariation(desc, identifier, weight)
+	if variable != 0 {
+		defer ct.release(variable)
+		if exact := ct.fontWithDescriptor(variable, float64(style.FontSize()), 0); exact != 0 {
+			ct.release(font)
+			return exact
+		}
+	}
+	return font
+}
+
+// registeredWeightVariation returns a borrowed wght identifier and a CSS
+// weight clamped to its supported range, or 0 for fonts without that axis.
+func registeredWeightVariation(axes uintptr, weight int) (uintptr, float64) {
+	for i := 0; i < ct.arrayGetCount(axes); i++ {
+		axis := ct.arrayGetValueAtIndex(axes, i)
+		identifier := ct.dictionaryGetValue(axis, ct.variationAxisID)
+		var tag int64
+		if identifier == 0 || !ct.numberGetValue(identifier, cfNumberSInt64Type, unsafe.Pointer(&tag)) || tag != 0x77676874 { // wght
+			continue
+		}
+		var lo, hi float64
+		minimum := ct.dictionaryGetValue(axis, ct.variationAxisMin)
+		maximum := ct.dictionaryGetValue(axis, ct.variationAxisMax)
+		if minimum != 0 && maximum != 0 &&
+			ct.numberGetValue(minimum, cfNumberFloat64Type, unsafe.Pointer(&lo)) &&
+			ct.numberGetValue(maximum, cfNumberFloat64Type, unsafe.Pointer(&hi)) {
+			return identifier, max(lo, min(float64(weight), hi))
+		}
+	}
+	return 0, 0
 }
 
 // registeredDesc returns the descriptor of the face of a registered family
@@ -962,6 +1053,11 @@ func (e *coreText) shapeText(text []rune, style Style, spans []Span, width float
 	font := e.ctFont(style)
 	if font == 0 || len(text) == 0 {
 		return nil
+	}
+	if len(spans) > 0 {
+		// After the typesetter and its lines are released, deferred
+		// below.
+		defer e.delegates.done()
 	}
 	lang := style.Lang
 	if ct.languageName == 0 || !languageShapes(text, lang) {
@@ -1262,22 +1358,40 @@ func (e *coreText) line(line uintptr, index []int, n int, italic bool) shapedLin
 // Japanese text, to the advance of the letter before it, so that the
 // widths of lines and the carets follow the pen. Only room ahead of the
 // pen counts: a mark placed back over its letter leaves the advances as
-// they are. Right-to-left runs keep theirs.
+// they are.
+//
+// Right to left, Core Text places glyphs off the pen where a font
+// attaches its letters cursively or places a mark ahead of its letter or
+// behind it: in Amiri, مَّرَضٌ starts with its tanween at 57, whose
+// advance takes the pen back to 0, and بِسْمِ ٱللَّهِ with a kasra at
+// -7.5. Its line is as wide as its last glyph's pen, which the advances
+// alone miss (128 of مَّرَضٌ's 203). So the room between a right-to-left
+// glyph and the pen, ahead or behind and from the line's start on, goes
+// to the advance of the glyph before it, or of the first glyph, and the
+// line is as wide as Core Text's (CTLineGetTypographicBounds).
 func penAdvances(runs []shapedRun) {
 	var prev *Glyph
 	var pen float32
 	for i := range runs {
 		for j := range runs[i].glyphs {
 			g := &runs[i].glyphs[j]
+			adv := g.Advance
 			if prev != nil && !prev.RTL && !g.RTL {
 				if gap := g.X - pen; gap > 1e-3 {
 					prev.Advance += gap
 					pen += gap
 				}
 			} else {
+				if gap := g.X - pen; g.RTL && (gap > 1e-3 || gap < -1e-3) {
+					if prev != nil {
+						prev.Advance += gap
+					} else {
+						g.Advance += gap
+					}
+				}
 				pen = g.X
 			}
-			pen += g.Advance
+			pen += adv
 			prev = g
 		}
 	}
@@ -1535,8 +1649,10 @@ func (e *coreText) inkInBand(f *Font, id uint32, lo, hi float32) (a, b float32, 
 }
 
 // The outline of a glyph, flattened into segments, as CGPathApply hands
-// its elements to the one callback made for it.
+// its elements to the one callback made for it. outlineMu serializes the
+// engines that read outlines, each System's on a goroutine of its own.
 var (
+	outlineMu   sync.Mutex
 	outlineOnce sync.Once
 	outlineFn   uintptr
 	outlineSegs [][4]float64
@@ -1550,8 +1666,10 @@ type cgPathElement struct {
 }
 
 // glyphOutline returns the outline of a glyph in points, y up, as line
-// segments. The text system's lock serializes its callers.
+// segments.
 func glyphOutline(font uintptr, glyph uint16) [][4]float64 {
+	outlineMu.Lock()
+	defer outlineMu.Unlock()
 	outlineOnce.Do(func() {
 		outlineFn = purego.NewCallback(func(_ uintptr, el *cgPathElement) uintptr {
 			pt := func(i int) [2]float64 {
@@ -1769,3 +1887,40 @@ func (e *coreText) forgetFonts() {
 
 // releaseFonts releases the CTFonts of the Fonts nothing refers to.
 func (e *coreText) releaseFonts() { e.releaseDead(ct.release) }
+
+// close releases what the engine holds of Core Text and Core Graphics
+// once its System is unreachable (engineCloser): the fonts of its styles,
+// with their attributes and typesetters, its CTFonts, its paragraph
+// styles, its color space, its italic attribute's name and the
+// descriptors of the app's fonts it registered.
+func (e *coreText) close() {
+	e.forgetPrimary()
+	e.forgetFonts()
+	e.closeFonts(ct.release)
+	release := func(obj uintptr) {
+		if obj != 0 {
+			ct.release(obj)
+		}
+	}
+	for _, p := range e.tabStyles {
+		release(p)
+	}
+	clear(e.tabStyles)
+	for i, p := range e.styles {
+		release(p)
+		e.styles[i] = 0
+	}
+	release(e.srgb)
+	release(e.italic)
+	e.srgb, e.italic = 0, 0
+	// Each face is in gaveFaces once, retained once; ownFaces and
+	// registered hold the same faces.
+	for _, faces := range e.gaveFaces {
+		for _, f := range faces {
+			release(f.desc)
+		}
+	}
+	clear(e.gaveFaces)
+	clear(e.ownFaces)
+	clear(e.registered)
+}
