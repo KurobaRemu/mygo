@@ -80,8 +80,12 @@ type WindowOptions struct {
 	// of the whole window.
 	UseContentSize bool
 	// X and Y of the top-left corner. The window is centered when both are
-	// zero.
-	X, Y                int
+	// zero, unless Position is set.
+	X, Y int
+	// Position, when set, is where the top-left corner goes, taken as
+	// given even at 0, 0: the window is not centered, and X and Y are
+	// ignored. Nil keeps the rule of X and Y.
+	Position            *Point
 	MinWidth, MinHeight int
 	MaxWidth, MaxHeight int
 	// FitContent sizes the page area to its page's content, and follows
@@ -98,6 +102,19 @@ type WindowOptions struct {
 	// Hidden creates the window without showing it. Call Show, typically
 	// from OnReadyToShow, to avoid a blank window while the page loads.
 	Hidden bool
+	// ConsumeActivationClick consumes the click that makes a non-key
+	// window key, without sending the press to its content (macOS,
+	// Windows). It applies to the page, native UI and embedded WebViews;
+	// system window controls keep their own behavior, while custom
+	// title-bar drag regions (`--app-region: drag`, `ui.Element.DragWindow`)
+	// require the window to be active first. On Windows, a regular
+	// WebView2 page (without Content) disables its child control while
+	// inactive so the activation click reaches the host window, which
+	// also prevents wheel scrolling, hover and file drops on that page
+	// until the window is active; native UI and embedded WebViews keep
+	// all three while inactive. By default the activation click also
+	// reaches the content. Other platforms ignore it.
+	ConsumeActivationClick bool
 	// Frameless removes the title bar and window chrome. Mark draggable
 	// areas with the CSS `--app-region: drag`.
 	Frameless bool
@@ -171,9 +188,15 @@ type WindowOptions struct {
 	// its content and material are cut to them, and its shadow follows
 	// them, as a launcher's or a floating panel's. The window need not be
 	// Transparent: its BackgroundColor fills its content, inside the
-	// corners. Windows 11 rounds a
+	// corners. On a titled window, macOS draws its corners at this radius
+	// in place of the system's, and still widens them near the rounded
+	// corners of a display, as it does its own. Windows 11 rounds a
 	// frameless window given one with the corners of its own windows,
-	// whatever the radius; Linux does not round it.
+	// whatever the radius. On Windows 10 and Linux, whose windows keep
+	// square corners, a Transparent frameless window's native UI cuts its
+	// frames to the radius itself, as does, on Linux, a Transparent one
+	// with a hidden title bar (TitleBarHidden, TitleBarHiddenInset), which
+	// the window manager does not decorate.
 	CornerRadius int
 	// Opacity of the window between 0 and 1 (default 1).
 	Opacity float64
@@ -216,8 +239,8 @@ type WindowOptions struct {
 	// PathUserData or the store of App.SetWindowStateStore, saved when
 	// the window closes and when the app quits. A window created with the
 	// same key, for example at the next launch, gets them back as long as
-	// it would show on a connected display: they override X, Y, Width,
-	// Height, UseContentSize, Maximized and FullScreen.
+	// it would show on a connected display: they override X, Y, Position,
+	// Width, Height, UseContentSize, Maximized and FullScreen.
 	// App.ClearWindowStates forgets them.
 	StateKey string
 
@@ -324,6 +347,13 @@ type Window struct {
 	flyoutSize platform.Size
 	// panel is WindowOptions.Panel.
 	panel bool
+	// cornerRadius is WindowOptions.CornerRadius: the content rounds its
+	// own corners to it where the system does not (Windows 10, Linux).
+	cornerRadius int
+	// transparent is WindowOptions.Transparent: the window shows what is
+	// behind it, so that the arc of its corners has something to show.
+	// frameless is WindowOptions.Frameless.
+	transparent, frameless bool
 	// active tells that the window is drawn as active (active.go);
 	// focusKnown, that it had the keyboard once or showed without it;
 	// keepActive, that SetActiveAppearance keeps it active. Main thread
@@ -644,7 +674,7 @@ func newWindow(opts WindowOptions, bg, tint *background, native uintptr, flyout 
 	id := windows.nextID
 	windows.Unlock()
 
-	w := &Window{id: id, parent: opts.Parent, trustedOrigins: opts.Page.TrustedOrigins, untrusted: opts.Page.Untrusted, secret: randomText(), stateKey: opts.StateKey, background: bg, vibrancyTint: tint, content: opts.Content != nil, panel: opts.Panel && flyout == nil, active: true}
+	w := &Window{id: id, parent: opts.Parent, trustedOrigins: opts.Page.TrustedOrigins, untrusted: opts.Page.Untrusted, secret: randomText(), stateKey: opts.StateKey, background: bg, vibrancyTint: tint, content: opts.Content != nil, panel: opts.Panel && flyout == nil, active: true, cornerRadius: opts.CornerRadius, transparent: opts.Transparent, frameless: opts.Frameless}
 	w.pg = &Page{w}
 	if flyout != nil {
 		w.fit = flyout.fit
@@ -742,13 +772,17 @@ func newWindow(opts WindowOptions, bg, tint *background, native uintptr, flyout 
 
 func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 	po := o.Page
+	x, y, center := o.X, o.Y, o.X == 0 && o.Y == 0
+	if o.Position != nil {
+		x, y, center = o.Position.X, o.Position.Y, false
+	}
 	p := &platform.WindowOptions{
 		Title:             o.Title,
-		X:                 o.X,
-		Y:                 o.Y,
+		X:                 x,
+		Y:                 y,
 		Width:             or(o.Width, 800),
 		Height:            or(o.Height, 600),
-		Center:            o.X == 0 && o.Y == 0,
+		Center:            center,
 		UseContentSize:    o.UseContentSize,
 		MinSize:           platform.Size{Width: o.MinWidth, Height: o.MinHeight},
 		MaxSize:           platform.Size{Width: o.MaxWidth, Height: o.MaxHeight},
@@ -789,6 +823,7 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 		Schemes:                Protocol.schemes(),
 		Panel:                  o.Panel,
 		PictureInPicture:       po.PictureInPicture,
+		ConsumeActivationClick: o.ConsumeActivationClick,
 	}
 	if o.Panel {
 		p.Minimizable, p.Maximizable, p.Fullscreenable = false, false, false
@@ -1089,11 +1124,14 @@ func (w *Window) IsFocused() bool { return get(w, platform.Window.IsFocused) }
 // CornerRadius returns the radius, in DIPs, that the window's corners are
 // rounded to on screen, for content inset from its edges to round its own
 // corners concentric with them: a card inset by d takes CornerRadius less
-// d. On macOS it is the frameless window's WindowOptions.CornerRadius, or
-// the one the system draws the window with, which depends on the system
+// d. On macOS it is the window's WindowOptions.CornerRadius, or the one
+// the system draws the window with, which depends on the system
 // and the title bar (on macOS 26, 26 with TitleBarHiddenInset's toolbar
 // and 16 without one); on Windows 11, the 8 of its rounded windows. It is 0 where the corners are square (full screen, a maximized
-// window on Windows, Linux, browsers) or the system does not tell it.
+// window on Windows, Linux, browsers) or the system does not tell it: a
+// transparent frameless window on Windows 10 or Linux rounds its content's
+// corners itself, at its WindowOptions.CornerRadius, as the system keeps them
+// square.
 func (w *Window) CornerRadius() float64 { return get(w, platform.Window.CornerRadius) }
 
 // Minimize minimizes the window.
@@ -1893,7 +1931,8 @@ func (p *Page) ToggleDevTools() {
 func (p *Page) Print() { p.w.page(platform.Window.Print) }
 
 // CapturePage returns a PNG screenshot of the visible page. For a window
-// showing Content it renders the content as it is.
+// showing Content it renders the content as it is. It returns an error if
+// the window closes before the screenshot is ready.
 func (w *Window) CapturePage() ([]byte, error) {
 	if w.content {
 		return w.captureContent()
@@ -1902,14 +1941,26 @@ func (w *Window) CapturePage() ([]byte, error) {
 		png []byte
 		err error
 	}
-	ch := make(chan result, 1)
+	// Closing and a late native reply may both answer before await resumes.
+	ch := make(chan result, 2)
+	ran := false
+	var off func()
 	w.do(func(n platform.Window) {
+		ran = true
+		if nativeCalls.stopped {
+			deliver(ch, result{err: errLoopStopped})
+			return
+		}
+		off = w.onClosed.add(func() { deliver(ch, result{err: errDestroyed}) }, false)
 		n.CapturePage(func(png []byte, err error) { deliver(ch, result{png, err}) })
 	})
-	if w.IsDestroyed() {
+	if !ran {
 		return nil, errDestroyed
 	}
 	r := await(ch)
+	if off != nil {
+		off()
+	}
 	return r.png, r.err
 }
 

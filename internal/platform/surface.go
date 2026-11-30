@@ -216,6 +216,9 @@ type TouchSurface interface {
 	// "cut", "copy", "paste" and "selectAll", at a point in DIPs; they come as
 	// SurfaceCommand.
 	ShowEditMenu(x, y float64, actions []string)
+	// HideEditMenu takes the menu of ShowEditMenu away, as what it was
+	// for loses the focus or a finger lands elsewhere.
+	HideEditMenu()
 	// ShowMagnifier shows the system's magnifier of what is at a point in
 	// DIPs, as a finger drags a text handle, until HideMagnifier.
 	ShowMagnifier(x, y float64)
@@ -612,9 +615,13 @@ type SurfaceEvent struct {
 	// DX and DY are scroll distances in DIPs; Precise marks touchpads and
 	// other devices that scroll by pixels rather than by lines. Momentum
 	// marks scrolling that continues after the fingers leave a touchpad.
+	// Swipe marks a touchpad's scroll that may be a swipe between pages
+	// (macOS): the content then reports whether it took the scroll
+	// sideways, for the swipe goes on where it did not.
 	DX, DY   float64
 	Precise  bool
 	Momentum bool
+	Swipe    bool
 	// Scale is PointerZoom's, and Rotation the radians clockwise two fingers
 	// turned since the last, on touch screens.
 	Scale, Rotation float64
@@ -639,8 +646,16 @@ type SurfaceEvent struct {
 	Code   KeyCode
 	Mods   Modifiers
 	Repeat bool
-	Text   string
-	Caret  int
+	// Handled, where a backend sets it on KeyPressed, is set to whether
+	// a handler of the content acted on the key (HandleInput, OnTextKey),
+	// rather than a text input keeping it to type, whose text the input
+	// method brings after it. A typing key that an element taking text
+	// itself (ui's TextCaret) takes is kept to type too: its text comes
+	// as an event the element may drop. A key taken either way reports
+	// true.
+	Handled *bool
+	Text    string
+	Caret   int
 	// Replace makes TextInput replace, and TextComposition compose over,
 	// the runes From to To of the last TextInputState.Text, instead of the
 	// selection.

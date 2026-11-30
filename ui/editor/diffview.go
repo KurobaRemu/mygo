@@ -17,7 +17,8 @@ type DiffState struct {
 	// Old and New are the texts compared; empty buffers are made when
 	// nil. New is the one edited when Editable, and can be the buffer of
 	// an editor's too: an edit in either shows in both. An empty text has
-	// no lines, as of a file added or deleted: its side numbers none.
+	// no lines, as of a file added or deleted: its side shows and numbers
+	// none, unless Editable, where typing starts on the line it shows.
 	Old, New *Buffer
 	// Layout shows the texts side by side, or one over the other.
 	Layout DiffLayout
@@ -79,7 +80,10 @@ type DiffState struct {
 	// new lines Old's, as an agent's changes are reviewed.
 	HunkActions bool
 	// LineSelection lets the numbers of lines be clicked and dragged to
-	// select lines, which OnLineSelection reports.
+	// select lines, which OnLineSelection reports. A drag selects from the
+	// line pressed to the one under the pointer, on the side it started
+	// on, and scrolls the view while it is held above or below it;
+	// DraggingLines reports it.
 	LineSelection   bool
 	OnLineSelection func(DiffLineRange)
 	// OnGutterButton shows a + on the gutter of the line under the
@@ -127,6 +131,9 @@ type DiffState struct {
 	expandV     int
 	selected    DiffLineRange
 	hasSel      bool
+	// selAnchor is the line of selected a drag or Shift-click extends
+	// from: the one pressed, or the end Shift-click left in place.
+	selAnchor int
 	// oldActive is set while the old side of a split view has the
 	// keyboard, and stays after it goes, until the new side has it.
 	oldActive bool
@@ -322,13 +329,26 @@ func (d *DiffState) CollapseAll() {
 // there are.
 func (d *DiffState) SelectedLines() (DiffLineRange, bool) { return d.selected, d.hasSel }
 
+// DraggingLines reports whether a drag over the numbers of lines is
+// selecting them, so that an app acting on the lines selected, as a git
+// client staging them, can act once the drag is released: the frame the
+// release brings reports false.
+func (d *DiffState) DraggingLines() bool {
+	for i := range d.eds {
+		if g := &d.eds[i].gesture; g.active && g.drag != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // SetSelectedLines selects lines, as clicking their numbers does; ok
 // false clears the selection.
 func (d *DiffState) SetSelectedLines(r DiffLineRange, ok bool) {
 	if r.End < r.Start {
 		r.Start, r.End = r.End, r.Start
 	}
-	d.selected, d.hasSel = r, ok
+	d.selected, d.hasSel, d.selAnchor = r, ok, r.Start
 }
 
 // GoToHunk puts the caret of the active side (ActiveSide) at the start
@@ -367,6 +387,9 @@ func (d *DiffState) ScrollY() float64 { return d.eds[1].scrollY }
 
 func (d *DiffState) SetScrollY(y float64) {
 	ed := d.editorOf(DiffNew)
+	// The position asked for stands, as State.SetScrollY's does, though
+	// the sides are there already or not laid out yet.
+	d.eds[0].reveal, d.eds[1].reveal = revealNone, revealNone
 	if d.Layout == DiffSplit && !d.FitContent {
 		// Both sides, which the frame keeps together (sharedScroll).
 		d.scroll.set(y)
@@ -460,20 +483,12 @@ func blockTop(h *heights, line int, below bool, is func(b *block) bool) (float64
 func (d *DiffState) deletedTop(line int) float64 {
 	ed := &d.eds[1]
 	h := &ed.view.heights
-	n := h.n
+	n := d.shownLines(ed.view.text, false)
 	for i, hk := range d.model.hunks {
 		if line < hk.A0 || line >= hk.A1 {
 			continue
 		}
-		// Where prepare put the block: above the change's first new line,
-		// or below the last line of the text.
-		at, below := hk.B0, false
-		if at >= n {
-			at, below = n-1, true
-		}
-		if at < 0 {
-			return 0
-		}
+		at, below := deletedAt(hk.B0, n)
 		// The line's top in the block by the tops prepare kept with it,
 		// which an edit since the last frame leaves as they were.
 		var blk block
@@ -974,18 +989,45 @@ func (d *DiffState) selectLine(side DiffSide, line int, extend bool) {
 	switch {
 	case extend && d.hasSel && d.selected.Side == side:
 		if line < d.selected.Start {
-			d.selected.Start = line
+			d.selected.Start, d.selAnchor = line, d.selected.End
 		} else {
-			d.selected.End = line
+			d.selected.End, d.selAnchor = line, d.selected.Start
 		}
 	case d.hasSel && d.selected.Side == side && d.selected.Start == line && d.selected.End == line:
 		d.hasSel = false
 	default:
-		d.selected, d.hasSel = DiffLineRange{Side: side, Start: line, End: line}, true
+		d.selected, d.hasSel, d.selAnchor = DiffLineRange{Side: side, Start: line, End: line}, true, line
 	}
 	if d.OnLineSelection != nil && d.hasSel {
 		d.OnLineSelection(d.selected)
 	}
+}
+
+// dragLine extends the selection from its anchor to a line of its side
+// the pointer drags over, reporting it when it changes. Lines of the
+// other side, as the added lines below deleted ones in a unified view,
+// leave it as it is.
+func (d *DiffState) dragLine(side DiffSide, line int) {
+	if !d.hasSel || side != d.selected.Side {
+		return
+	}
+	r := DiffLineRange{Side: side, Start: min(d.selAnchor, line), End: max(d.selAnchor, line)}
+	if r == d.selected {
+		return
+	}
+	d.selected = r
+	if d.OnLineSelection != nil {
+		d.OnLineSelection(r)
+	}
+}
+
+// deletedLineAt returns the old line of a unified view's deleted block b
+// at height y from the block's top, by the tops of its lines, the
+// annotations under a line its own.
+func (d *DiffState) deletedLineAt(b *block, y float64) int {
+	tops := d.deletedTops[b.hunk]
+	i := sort.Search(len(tops), func(i int) bool { return tops[i] > y })
+	return b.from + min(max(i-1, 0), b.to-b.from-1)
 }
 
 // activeHunk returns the hunk under the pointer on either side, or else

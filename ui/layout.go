@@ -152,7 +152,9 @@ func place(e *node, x, y float32) {
 		}
 		if e.snap != SnapNone || s.snap != nil {
 			// Where it rests, if it snaps (ScrollSnap).
-			placeSnapper(e)
+			if place := placeSnapper.Load(); place != nil {
+				(*place)(e)
+			}
 		}
 		if t := e.track; t != nil {
 			t.MaxX, t.MaxY = float32(mx), float32(my)
@@ -1397,9 +1399,9 @@ func byBaselineItem(c *node, self Align, e *node, autoCross bool) bool {
 
 // boxBaseline returns how far below the top of an element laid out its
 // first baseline is, as CSS's: that of its first line of text, or that of
-// its first child (in a row, of the first child aligned by its baseline),
-// which a child without one takes from its bottom; false for an element
-// with neither text nor children.
+// its first child (in a row, of the first child aligned by its baseline
+// or marked baseline), which a child without one takes from its
+// bottom; false for an element with neither text nor children.
 func boxBaseline(e *node) (float32, bool) {
 	switch e.kind {
 	case kindText:
@@ -1432,7 +1434,7 @@ func boxBaseline(e *node) (float32, bool) {
 		if !e.row || e.grid {
 			break
 		}
-		if byBaseline(ch, align, e) {
+		if byBaseline(ch, align, e) || ch.baseline {
 			first = ch
 			break
 		}

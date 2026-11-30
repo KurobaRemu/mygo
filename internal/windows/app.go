@@ -79,7 +79,13 @@ type Backend struct {
 	taskbarFailed        bool
 	taskbarButtonCreated uint32
 
-	watchingPower    bool
+	watchingPower bool
+	// keepRunning counts the KeepRunning holders, and throttlingBefore is
+	// the power throttling policy the process had before the first of
+	// them, if throttlingKnown, which the last release puts back (power.go).
+	keepRunning      int
+	throttlingBefore powerThrottlingState
+	throttlingKnown  bool
 	clipboardChanged func()
 	notifications    map[string]*notification
 
@@ -107,11 +113,13 @@ type Backend struct {
 	// MyGo is showing: TrackPopupMenuEx runs the menu loop that creates
 	// their windows, and their submenus', unlike the loops of a menu bar's
 	// dropdowns and of Windows' window menu, which are not MyGo's
-	// (menuProc).
+	// (menuProc). popupDPI is the DPI of the monitor the popup shows on
+	// while one does, 0 otherwise (trackPopup).
 	menuHook    uintptr
 	menuGlass   bool
 	menuWindows map[uintptr]*menuWindow
 	popups      int
+	popupDPI    int
 	// comp shows the controls of windows with a material behind them
 	// (compositor.go). compRetry is when to try making it again after
 	// compFails failures in a row, and composeAt when timerCompose draws
@@ -577,9 +585,18 @@ func (a appController) Unhide() {
 	a.b.hidden = nil
 }
 
-func (a appController) IsHidden() bool        { return len(a.b.hidden) > 0 }
-func (a appController) SetBadge(label string) { a.b.badge = label }
-func (a appController) Badge() string         { return a.b.badge }
+func (a appController) IsHidden() bool { return len(a.b.hidden) > 0 }
+func (a appController) SetBadge(label string) {
+	a.b.badge = label
+	if badgeApply == nil {
+		return
+	}
+	for _, w := range a.b.windows {
+		badgeApply(w)
+	}
+}
+
+func (a appController) Badge() string { return a.b.badge }
 
 // IsActive reports whether the window in front is one of the app's.
 func (a appController) IsActive() bool {

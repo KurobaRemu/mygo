@@ -253,6 +253,12 @@ func pressKey(w *mygo.Window, code uint16, chars string) (ok bool) {
 	return ok
 }
 
+// pressKeyFlags is pressKey with the modifier flags (NSEventModifierFlags) held.
+func pressKeyFlags(w *mygo.Window, code uint16, chars string, flags uint) (ok bool) {
+	mygo.RunOnMain(func() { ok = darwin.TestKeyFlags(w.NativeHandle(), code, chars, flags) })
+	return ok
+}
+
 // dragFiles drags files from another application to (x, y) and drops them
 // there, as AppKit does: the surface is the view under the pointer, in the
 // content or over a page, whose drag it hands to the page's web view.
@@ -376,6 +382,10 @@ func popupMenus() ([][]string, bool)                 { return nil, false }
 func choosePopupItem(string) bool                    { return false }
 func popupItemEnabled(string) (bool, bool)           { return false, false }
 
+// keyboardTarget would say where keys typed now go, which only Windows'
+// tests ask the system.
+func keyboardTarget(*mygo.Window) string { return "" }
+
 // pressEscape presses Escape in the key window, as the keyboard does.
 func pressEscape(*mygo.Window) bool {
 	mygo.RunOnMain(func() { darwin.TestAppKey(53, "\x1b") })
@@ -476,6 +486,18 @@ func pressLetter(w *mygo.Window, letter byte, cmd bool) (ok bool) {
 	return ok
 }
 
+// pressPageLetter presses the key of an uppercase letter in a window showing
+// a web page, sending it to the window's first responder.
+func pressPageLetter(w *mygo.Window, letter byte) (ok bool) {
+	code, known := map[byte]uint16{'J': 0x26, 'K': 0x28, 'L': 0x25}[letter]
+	if !known {
+		return false
+	}
+	chars := string(rune(letter - 'A' + 'a'))
+	mygo.RunOnMain(func() { ok = darwin.TestPageKeyShift(w.NativeHandle(), code, chars, false) })
+	return ok
+}
+
 func glassTint(w *mygo.Window) (red, green, blue, alpha float64, ok bool) {
 	mygo.RunOnMain(func() { red, green, blue, alpha = darwin.TestGlassTint(w.NativeHandle()) })
 	return red, green, blue, alpha, true
@@ -497,6 +519,22 @@ func nativeGlassTint(w *mygo.Window) (red, green, blue, alpha float64) {
 }
 
 func activateApp() { mygo.RunOnMain(darwin.TestActivate) }
+
+func checkActivationHit(t *testing.T, w *mygo.Window, kind string, enabled bool) {
+	t.Helper()
+	wantClass := "MyGoWebView"
+	if kind == "native" {
+		wantClass = "MyGoSurfaceView"
+	}
+	eventually(t, "the content placed", func() bool { return hitView(w, 100, 100) == wantClass })
+	var accepts bool
+	mygo.RunOnMain(func() { accepts = darwin.TestAcceptsFirstMouse(w.NativeHandle(), 100, 100) })
+	if accepts == enabled {
+		t.Fatalf("acceptsFirstMouse = %v, want %v", accepts, !enabled)
+	}
+}
+
+func requireForeground(_ *testing.T, w *mygo.Window) { w.Focus() }
 
 // Only X servers keep a keyboard's state for the tests after a test: see
 // left_behind_linux_test.go.

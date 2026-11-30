@@ -5,6 +5,7 @@ package windows
 import (
 	"errors"
 	"log"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -91,6 +92,9 @@ type window struct {
 	// taskbarButton is whether Explorer has sent TaskbarButtonCreated for
 	// the window's current taskbar button.
 	taskbarButton bool
+	// badgeShown is whether the shell took the app's badge as the overlay
+	// of the window's taskbar button.
+	badgeShown bool
 	// placing is the rectangle, in pixels, that place is moving the window
 	// to, already in the DPI of its display: WM_DPICHANGED keeps it.
 	placing *rect
@@ -164,6 +168,12 @@ type window struct {
 	calls        map[int]func(string, error)
 	nextCall     int
 
+	active bool
+	// atePageUp is the mouse button release of an activation press
+	// WM_MOUSEACTIVATE ate on a WebView2 page window, held until the
+	// release arrives so it does not land in the page as an orphan mouseup.
+	atePageUp uint32
+
 	// flyoutLeft tells that the activation left the window's focusable
 	// flyout for another app's window, which draws the window inactive
 	// though the flyout still shows (keepsActive).
@@ -221,10 +231,7 @@ func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler)
 		return nil, errors.New("mygo: cannot create a window")
 	}
 	b.windows[w.hwnd] = w
-	if o.Panel || o.Frameless && o.CornerRadius > 0 {
-		// Windows 11 gives tool windows the small corners of menus, and
-		// frameless windows none: rounded, they take its own corners,
-		// whatever the radius.
+	if w.roundsCorners(o.Resizable) {
 		w.roundFlyout()
 	}
 	if o.Flyout != nil {
@@ -337,6 +344,9 @@ func (w *window) styles() (style, ex uint32) {
 	if !o.Focusable {
 		ex |= wsExNoActivate
 	}
+	if w.drawsAll(o.Resizable) {
+		style = style&^wsCaption | wsPopup
+	}
 	if o.Panel {
 		// Out of the taskbar and Alt+Tab, on whichever virtual desktop
 		// is current as it shows, and above other apps' windows. Without
@@ -349,6 +359,78 @@ func (w *window) styles() (style, ex uint32) {
 		ex |= wsExNoRedirect
 	}
 	return style, ex
+}
+
+// drawsAll reports a window that shows nothing of the system's around
+// what it draws: frameless, without a shadow, rounded corners or a size
+// the user changes, as a button or a badge over other apps' windows, which
+// takes the shape and the size of its content. It is a popup (WS_POPUP):
+// Windows gives every overlapped window a caption (WS_CAPTION), even one
+// whose style has none, and keeps a window with a caption at least as
+// large as the caption and its buttons, 136 by 39 pixels at 100%,
+// whatever WM_GETMINMAXINFO answers. Nor does a panel take Windows 11's
+// rounded corners (roundsCorners), which come with a border and a shadow.
+func (w *window) drawsAll(resizable bool) bool {
+	o := w.opts
+	return w.frameless && !w.shadow && !resizable && o.CornerRadius <= 0 && o.Flyout == nil
+}
+
+// roundsCorners reports whether DWM rounds the window's corners. Windows
+// 11 gives tool windows the small corners of menus, and frameless windows
+// none: rounded, they take its own corners, whatever the radius.
+func (w *window) roundsCorners(resizable bool) bool {
+	o := w.opts
+	return o.Panel && !w.drawsAll(resizable) || o.Frameless && o.CornerRadius > 0
+}
+
+// keepSizeLimits holds a popup (drawsAll) within its minimum and maximum
+// sizes, which DefWindowProc applies (WM_GETMINMAXINFO) only to windows
+// with a caption or borders to resize by.
+func (w *window) keepSizeLimits(pos *windowPos) {
+	if pos.Flags&swpNoSize != 0 || w.fullScreen || w.opts.Flyout != nil || !w.hasStyle(wsPopup) || w.hasStyle(wsThickFrame) {
+		return
+	}
+	dpi := dpiOf(w.hwnd)
+	pos.CX = clampPx(pos.CX, w.minW, w.maxW, dpi)
+	pos.CY = clampPx(pos.CY, w.minH, w.maxH, dpi)
+}
+
+// clampPx holds v within min and max DIPs at dpi, 0 meaning no limit.
+func clampPx(v int32, min, max, dpi int) int32 {
+	if max > 0 && v > toPx(max, dpi) {
+		v = toPx(max, dpi)
+	}
+	if min > 0 && v < toPx(min, dpi) {
+		v = toPx(min, dpi)
+	}
+	return v
+}
+
+// fitStyle makes the window a popup while it draws all it shows, and
+// gives it its caption back, and a panel its corners, once a shadow or
+// borders to resize it by make it show the system's frame again.
+func (w *window) fitStyle() {
+	if w.opts.Flyout != nil || w.fullScreen {
+		return
+	}
+	resizable := w.IsResizable()
+	popup := w.drawsAll(resizable)
+	if popup == w.hasStyle(wsPopup) {
+		return
+	}
+	style := windowLong(w.hwnd, gwlStyle)
+	if popup {
+		style = style&^wsCaption | wsPopup
+	} else {
+		style = style&^wsPopup | wsCaption
+	}
+	setWindowLong(w.hwnd, gwlStyle, style)
+	pref := int32(dwmwcpDefault)
+	if w.roundsCorners(resizable) {
+		pref = dwmwcpRound
+	}
+	procDwmSetWindowAttribute.Call(w.hwnd, dwmwaWindowCornerPreference, uintptr(unsafe.Pointer(&pref)), 4)
+	procSetWindowPos.Call(w.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
 
 // placeInitially sizes and positions a new window, in the DPI of the
@@ -497,6 +579,56 @@ func (w *window) monitor() uintptr {
 	return m
 }
 
+// releaseMessage maps a mouse-down message from WM_MOUSEACTIVATE to its
+// matching mouse-up message.
+func releaseMessage(down uint16) uint32 {
+	switch down {
+	case wmLButtonDown:
+		return wmLButtonUp
+	case wmRButtonDown:
+		return wmRButtonUp
+	case wmMButtonDown:
+		return wmMButtonUp
+	case wmXButtonDown:
+		return wmXButtonUp
+	}
+	return 0
+}
+
+// webViewChild returns WebView2's direct child window (Chrome_WidgetWin_0)
+// under w.hwnd, or 0 if none exists. That class name is WebView2's
+// undocumented internal host window; when it is absent, syncWebViewEnabled
+// is a no-op and the activation click falls back to reaching the page.
+func (w *window) webViewChild() uintptr {
+	const gwHwndNext = 2
+	for h, _, _ := procGetTopWindow.Call(w.hwnd); h != 0; h, _, _ = procGetNextWindow.Call(h, gwHwndNext) {
+		var buf [32]uint16
+		n, _, _ := procGetClassNameW.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if syscall.UTF16ToString(buf[:n]) == "Chrome_WidgetWin_0" {
+			return h
+		}
+	}
+	return 0
+}
+
+// syncWebViewEnabled disables WebView2's child window while an inactive
+// window has ConsumeActivationClick set (or is still awaiting the release of
+// an eaten activation press), so Windows routes WM_MOUSEACTIVATE and the
+// matching button-up to w.hwnd instead of WebView2's cross-process
+// Chrome_RenderWidgetHostHWND.
+func (w *window) syncWebViewEnabled() {
+	if !webViewBuilt || !w.opts.ConsumeActivationClick || w.host != nil || w.surface != nil || w.controller == 0 {
+		return
+	}
+	if child := w.webViewChild(); child != 0 {
+		enable := uintptr(0)
+		if w.active && w.atePageUp == 0 {
+			enable = 1
+		}
+		procEnableWindow.Call(child, enable)
+	}
+}
+
 // message handles a window message; ok false lets DefWindowProc run.
 func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 	if m == w.b.taskbarButtonCreated && m != 0 {
@@ -509,8 +641,23 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			return r, true
 		}
 	}
-	if m == wmMouseActivate && w.ownsFocusableFlyout() {
+	if m == wmMouseActivate && (w.ownsFocusableFlyout() || !w.active && w.opts.ConsumeActivationClick && loword(lp) == htClient) {
+		if w.surface != nil {
+			w.surface.eatActivationRelease(hiword(lp))
+		} else if w.opts.ConsumeActivationClick && w.controller != 0 {
+			w.atePageUp = releaseMessage(hiword(lp))
+		}
 		return maActivateAndEat, true
+	}
+	if m != 0 && m == w.atePageUp {
+		w.atePageUp = 0
+		procReleaseCapture.Call()
+		w.syncWebViewEnabled()
+		if w.active {
+			// WM_SETFOCUS came while the child was disabled, so MoveFocus could not take focus yet.
+			w.focusWebView()
+		}
+		return 0, true
 	}
 	if m == wmNCActivate && wp == 0 && w.keepsActive() {
 		// Its flyout takes the activation: the frame and the material
@@ -587,18 +734,38 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 		w.h.Moved()
 		return 0, true
 	case wmActivate:
-		if loword(wp) != waInactive {
+		const waClickActive = 2
+		w.active = loword(wp) != waInactive
+		if loword(wp) != waClickActive {
+			w.atePageUp = 0
+		}
+		w.syncWebViewEnabled()
+		if loword(wp) == waClickActive && w.atePageUp != 0 {
+			procSetCapture.Call(w.hwnd)
+		}
+		if w.active {
 			w.flyoutLeft = false
 		}
 		if w.caption != nil {
-			w.caption.activate(loword(wp) != waInactive || w.keepsActive())
+			w.caption.activate(w.active || w.keepsActive())
 		}
-		if loword(wp) == waInactive {
+		if !w.active {
 			w.h.Blurred()
 		} else {
 			w.h.Focused()
 		}
 		return 0, false
+	case wmCaptureChanged:
+		if w.atePageUp != 0 && lp != w.hwnd {
+			w.atePageUp = 0
+			w.syncWebViewEnabled()
+		}
+	case wmLButtonDown, wmLButtonDblClk, wmRButtonDown, wmRButtonDblClk, wmMButtonDown, wmMButtonDblClk, wmXButtonDown, wmXButtonDblClk:
+		if w.atePageUp != 0 {
+			w.atePageUp = 0
+			procReleaseCapture.Call()
+			w.syncWebViewEnabled()
+		}
 	case wmSetFocus:
 		if w.menusHaveKeyboard {
 			return 0, true // the page gets it back once the menus close
@@ -628,6 +795,9 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			r = w.placing
 		}
 		procSetWindowPos.Call(w.hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), swpNoZOrder|swpNoActivate)
+		if badgeApply != nil && w.b.badge != "" {
+			badgeApply(w) // drawn at the new DPI
+		}
 		return 0, true
 	case wmNCCalcSize:
 		if w.captionless() && wp != 0 && !w.fullScreen {
@@ -647,12 +817,22 @@ func (w *window) message(m uint32, wp, lp uintptr) (uintptr, bool) {
 			procFillRect.Call(wp, uintptr(unsafe.Pointer(&r)), brush)
 		}
 		return 1, true
+	case wmStyleChanging:
+		if int32(wp) == gwlStyle && w.surface != nil && w.surface.cloaked {
+			styles := (*styleStruct)(native(lp))
+			if styles.Old&wsChild == 0 && styles.New&wsChild != 0 {
+				// DWM can refuse to uncloak a child HWND. Clear the
+				// first-frame cloak while this window is still top-level.
+				w.surface.uncloak()
+			}
+		}
 	case wmWindowPosChanging:
 		pos := (*windowPos)(native(lp))
 		if pos.Flags&swpShowWindow != 0 && w.surface != nil {
 			w.surface.showing()
 		}
 		w.maximizeInWorkArea(pos)
+		w.keepSizeLimits(pos)
 		if !w.movable {
 			pos.Flags |= swpNoMove
 		}
@@ -950,6 +1130,8 @@ func (w *window) cleanup() {
 	if w.closed {
 		return
 	}
+	// Also while Windows destroys it with its owner.
+	w.destroying = true
 	w.closeWebViews()
 	w.closed = true
 	if w.opts.Modal && w.parent != nil && !w.parent.closed {
@@ -1101,6 +1283,7 @@ func (w *window) SetResizable(v bool) {
 		bits |= wsMaximizeBox
 	}
 	w.setStyle(bits, v)
+	w.fitStyle()
 	if w.captionless() && w.shadow && w.opts.Flyout == nil {
 		// Without borders, the window needs its frame extended for its
 		// shadow, which with borders it may not have (frameBorder).
@@ -1175,9 +1358,14 @@ func (w *window) ShowInactive() {
 		defer w.surface.fillUnder()
 	}
 	if w.showMaximized {
-		// Maximizing activates the window; there is no inactive variant.
 		w.showMaximized = false
-		procShowWindow.Call(w.hwnd, swShowMaximized)
+		if theBackend.background {
+			w.behindForeground()
+		}
+		w.showMaximizedInactive()
+		if theBackend.background {
+			w.behindForeground()
+		}
 		return
 	}
 	if !theBackend.background {
@@ -1253,7 +1441,7 @@ func (w *window) CornerRadius() float64 {
 	if w.host != nil || !windows11() || w.fullScreen || w.IsMaximized() {
 		return 0
 	}
-	if w.frameless && !w.opts.Panel && w.opts.CornerRadius <= 0 {
+	if w.frameless && !w.roundsCorners(w.IsResizable()) {
 		return 0
 	}
 	return 8
@@ -1349,6 +1537,7 @@ func (w *window) setFullScreen(v bool, byApp bool) {
 		w.attachMenu()
 		procSetWindowPlacement.Call(w.hwnd, uintptr(unsafe.Pointer(&w.saved.placement)))
 		procSetWindowPos.Call(w.hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpFrameChanged)
+		w.fitStyle() // to a shadow given or taken in full screen
 	}
 	w.reframing = false
 	kind := uintptr(sizeRestored)
@@ -1445,6 +1634,7 @@ func (w *window) updateLayered() {
 // along the top of the client area.
 func (w *window) SetHasShadow(v bool) {
 	w.shadow = v
+	w.fitStyle()
 	w.applyTransparentFramePolicy()
 	if !w.captionless() || w.vibrancy != "" {
 		return

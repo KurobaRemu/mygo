@@ -20,6 +20,11 @@ func (v *view) units(i int) int {
 	return rope.Prefix(v.shown.text, rope.ByteOfRune(v.shown.text, max(0, min(i, v.shown.Len())))).Units
 }
 
+// runeOfUnits returns the rune of the text shown at UTF-16 unit u of it.
+func (v *view) runeOfUnits(u int) int {
+	return rope.RuneOfUnit(v.shown.text, max(0, u))
+}
+
 func countUnits(s string) int {
 	n := 0
 	for _, r := range s {
@@ -331,6 +336,19 @@ func (v *view) SetMarkedText(r *ui.TextInputRange, s string, selected ui.TextInp
 	v.compose, v.composeSelected = s, selected
 	v.composeCaret = utf8.RuneCountInString(s[:ui.UTF16ByteOffset(s, selected.End)])
 	v.updateComposition()
+	v.reveal = true
+	v.publish()
+}
+
+// SetTextSelection moves the selection, as an on-screen keyboard's cursor
+// does (ui.TextInputSelectionSetter).
+func (v *view) SetTextSelection(r ui.TextInputRange) {
+	v.sync()
+	v.commitCompose()
+	v.selAnchor, v.caret = v.runeOfUnits(r.Start), v.runeOfUnits(r.End)
+	v.affinity = ui.TextDownstream
+	v.hasDesired = false
+	v.coalesce = false
 	v.reveal = true
 	v.publish()
 }

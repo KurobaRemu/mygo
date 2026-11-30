@@ -107,6 +107,13 @@ var ct struct {
 	weightTrait           uintptr
 	symbolicTrait         uintptr
 	srgbName              uintptr
+	fontCopyVariationAxes func(font uintptr) uintptr
+	fontCopyVariation     func(font uintptr) uintptr
+	descriptorVariation   func(desc, identifier uintptr, value float64) uintptr
+	variationAxisID       uintptr
+	variationAxisMin      uintptr
+	variationAxisMax      uintptr
+	variationAxisDefault  uintptr
 	fontWithDescriptor    func(desc uintptr, size float64, matrix uintptr) uintptr
 	uiFontForLanguage     func(typ uint32, size float64, language uintptr) uintptr
 	fontWithTraits        func(font uintptr, size float64, matrix uintptr, value, mask uint32) uintptr
@@ -248,6 +255,13 @@ func loadCoreText() error {
 	ct.traitsAttribute = value(text, "kCTFontTraitsAttribute")
 	ct.weightTrait = value(text, "kCTFontWeightTrait")
 	ct.symbolicTrait = value(text, "kCTFontSymbolicTrait")
+	bind(text, &ct.fontCopyVariationAxes, "CTFontCopyVariationAxes")
+	bind(text, &ct.fontCopyVariation, "CTFontCopyVariation")
+	bind(text, &ct.descriptorVariation, "CTFontDescriptorCreateCopyWithVariation")
+	ct.variationAxisID = value(text, "kCTFontVariationAxisIdentifierKey")
+	ct.variationAxisMin = value(text, "kCTFontVariationAxisMinimumValueKey")
+	ct.variationAxisMax = value(text, "kCTFontVariationAxisMaximumValueKey")
+	ct.variationAxisDefault = value(text, "kCTFontVariationAxisDefaultValueKey")
 	bind(text, &ct.fontWithDescriptor, "CTFontCreateWithFontDescriptor")
 	bind(text, &ct.availableFamilyNames, "CTFontManagerCopyAvailableFontFamilyNames")
 	bind(text, &ct.uiFontForLanguage, "CTFontCreateUIFontForLanguage")
@@ -920,7 +934,53 @@ func withFeatures(font uintptr, fs []feature) uintptr {
 // registeredFont returns the font of the face of a registered family that
 // best matches a style, owned.
 func registeredFont(faces []registeredFace, style Style) uintptr {
-	return ct.fontWithDescriptor(registeredDesc(faces, style), float64(style.FontSize()), 0)
+	desc := registeredDesc(faces, style)
+	font := ct.fontWithDescriptor(desc, float64(style.FontSize()), 0)
+	if font == 0 {
+		return 0
+	}
+	axes := ct.fontCopyVariationAxes(font)
+	if axes == 0 {
+		return font
+	}
+	defer ct.release(axes)
+	identifier, weight := registeredWeightVariation(axes, style.weight())
+	if identifier == 0 {
+		return font
+	}
+	// Named instances approximate CSS weights. Set only wght, preserving
+	// the selected face's italic and other variation coordinates.
+	variable := ct.descriptorVariation(desc, identifier, weight)
+	if variable != 0 {
+		defer ct.release(variable)
+		if exact := ct.fontWithDescriptor(variable, float64(style.FontSize()), 0); exact != 0 {
+			ct.release(font)
+			return exact
+		}
+	}
+	return font
+}
+
+// registeredWeightVariation returns a borrowed wght identifier and a CSS
+// weight clamped to its supported range, or 0 for fonts without that axis.
+func registeredWeightVariation(axes uintptr, weight int) (uintptr, float64) {
+	for i := 0; i < ct.arrayGetCount(axes); i++ {
+		axis := ct.arrayGetValueAtIndex(axes, i)
+		identifier := ct.dictionaryGetValue(axis, ct.variationAxisID)
+		var tag int64
+		if identifier == 0 || !ct.numberGetValue(identifier, cfNumberSInt64Type, unsafe.Pointer(&tag)) || tag != 0x77676874 { // wght
+			continue
+		}
+		var lo, hi float64
+		minimum := ct.dictionaryGetValue(axis, ct.variationAxisMin)
+		maximum := ct.dictionaryGetValue(axis, ct.variationAxisMax)
+		if minimum != 0 && maximum != 0 &&
+			ct.numberGetValue(minimum, cfNumberFloat64Type, unsafe.Pointer(&lo)) &&
+			ct.numberGetValue(maximum, cfNumberFloat64Type, unsafe.Pointer(&hi)) {
+			return identifier, max(lo, min(float64(weight), hi))
+		}
+	}
+	return 0, 0
 }
 
 // registeredDesc returns the descriptor of the face of a registered family
@@ -1298,22 +1358,40 @@ func (e *coreText) line(line uintptr, index []int, n int, italic bool) shapedLin
 // Japanese text, to the advance of the letter before it, so that the
 // widths of lines and the carets follow the pen. Only room ahead of the
 // pen counts: a mark placed back over its letter leaves the advances as
-// they are. Right-to-left runs keep theirs.
+// they are.
+//
+// Right to left, Core Text places glyphs off the pen where a font
+// attaches its letters cursively or places a mark ahead of its letter or
+// behind it: in Amiri, مَّرَضٌ starts with its tanween at 57, whose
+// advance takes the pen back to 0, and بِسْمِ ٱللَّهِ with a kasra at
+// -7.5. Its line is as wide as its last glyph's pen, which the advances
+// alone miss (128 of مَّرَضٌ's 203). So the room between a right-to-left
+// glyph and the pen, ahead or behind and from the line's start on, goes
+// to the advance of the glyph before it, or of the first glyph, and the
+// line is as wide as Core Text's (CTLineGetTypographicBounds).
 func penAdvances(runs []shapedRun) {
 	var prev *Glyph
 	var pen float32
 	for i := range runs {
 		for j := range runs[i].glyphs {
 			g := &runs[i].glyphs[j]
+			adv := g.Advance
 			if prev != nil && !prev.RTL && !g.RTL {
 				if gap := g.X - pen; gap > 1e-3 {
 					prev.Advance += gap
 					pen += gap
 				}
 			} else {
+				if gap := g.X - pen; g.RTL && (gap > 1e-3 || gap < -1e-3) {
+					if prev != nil {
+						prev.Advance += gap
+					} else {
+						g.Advance += gap
+					}
+				}
 				pen = g.X
 			}
-			pen += g.Advance
+			pen += adv
 			prev = g
 		}
 	}
@@ -1809,3 +1887,40 @@ func (e *coreText) forgetFonts() {
 
 // releaseFonts releases the CTFonts of the Fonts nothing refers to.
 func (e *coreText) releaseFonts() { e.releaseDead(ct.release) }
+
+// close releases what the engine holds of Core Text and Core Graphics
+// once its System is unreachable (engineCloser): the fonts of its styles,
+// with their attributes and typesetters, its CTFonts, its paragraph
+// styles, its color space, its italic attribute's name and the
+// descriptors of the app's fonts it registered.
+func (e *coreText) close() {
+	e.forgetPrimary()
+	e.forgetFonts()
+	e.closeFonts(ct.release)
+	release := func(obj uintptr) {
+		if obj != 0 {
+			ct.release(obj)
+		}
+	}
+	for _, p := range e.tabStyles {
+		release(p)
+	}
+	clear(e.tabStyles)
+	for i, p := range e.styles {
+		release(p)
+		e.styles[i] = 0
+	}
+	release(e.srgb)
+	release(e.italic)
+	e.srgb, e.italic = 0, 0
+	// Each face is in gaveFaces once, retained once; ownFaces and
+	// registered hold the same faces.
+	for _, faces := range e.gaveFaces {
+		for _, f := range faces {
+			release(f.desc)
+		}
+	}
+	clear(e.gaveFaces)
+	clear(e.ownFaces)
+	clear(e.registered)
+}

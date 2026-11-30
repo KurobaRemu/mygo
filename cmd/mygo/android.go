@@ -42,6 +42,44 @@ var androidABIs = []struct{ abi, goarch, triple string }{
 	{"x86_64", "amd64", "x86_64-linux-android"},
 }
 
+// androidABI is the Android name of an ABI named by it or by its GOARCH,
+// or "".
+func androidABI(name string) string {
+	for _, a := range androidABIs {
+		if name == a.abi || name == a.goarch {
+			return a.abi
+		}
+	}
+	return ""
+}
+
+// allows reports whether the app is built for abi (android.abis).
+func (o Android) allows(abi string) bool {
+	return len(o.ABIs) == 0 || slices.ContainsFunc(o.ABIs, func(a string) bool { return androidABI(a) == abi })
+}
+
+// buildABIs are the ABIs a build for arch makes: arch's, or every one
+// android.abis allows when arch is "".
+func (o Android) buildABIs(arch string) ([]string, error) {
+	if arch != "" {
+		abi := androidABI(arch)
+		if abi == "" {
+			return nil, fmt.Errorf("unknown Android architecture %q: arm64, arm or amd64", arch)
+		}
+		if !o.allows(abi) {
+			return nil, fmt.Errorf("android.abis leaves out %s", arch)
+		}
+		return []string{abi}, nil
+	}
+	var abis []string
+	for _, a := range androidABIs {
+		if o.allows(a.abi) {
+			abis = append(abis, a.abi)
+		}
+	}
+	return abis, nil
+}
+
 // androidToolchain is the Android SDK, its NDK and the JDK Gradle runs on.
 type androidToolchain struct {
 	sdk, ndk, ndkBin, javaHome string
@@ -147,8 +185,9 @@ func (t *androidToolchain) buildGo(ctx context.Context, c, dc *Config, tk *task,
 		}
 	}
 	env := []string{"GOOS=android", "GOARCH=" + a.goarch, "CGO_ENABLED=1", "CC=" + t.clang(c, abi),
-		// 16 KB pages, which new devices have and Google Play asks for.
-		"CGO_LDFLAGS=-Wl,-z,max-page-size=16384"}
+		// 16 KB pages, which new devices have and Google Play asks for,
+		// after the user's flags, which replacing them would drop.
+		"CGO_LDFLAGS=" + androidCgoLDFlags(os.Getenv("CGO_LDFLAGS"))}
 	if a.goarch == "arm" {
 		env = append(env, "GOARM=7")
 	}
@@ -175,7 +214,7 @@ func (t *androidToolchain) buildGo(ctx context.Context, c, dc *Config, tk *task,
 		return err
 	}
 	os.Remove(strings.TrimSuffix(out, ".so") + ".h")
-	return nil
+	return checkSize(out, opts.maxSize)
 }
 
 // clang is the NDK's compiler for abi.
@@ -425,6 +464,9 @@ func (o Android) packagingProps(props map[string]string) {
 	if o.ExtractNativeLibs {
 		props["mygoExtractNativeLibs"] = "true"
 	}
+	if o.V1Signing {
+		props["mygoV1Signing"] = "true"
+	}
 }
 
 // versionCode is the integer version Google Play orders uploads by.
@@ -445,8 +487,9 @@ func (o Android) versionCode(version string) int {
 
 // gradle builds the app with the host's project in dir: tasks such as
 // :app:assembleRelease, with the app's Go libraries in jniLibs and its
-// resources, manifest and icons in work.
-func (t *androidToolchain) gradle(ctx context.Context, c, dc *Config, dir, work, jniLibs string, tasks ...string) error {
+// resources, manifest and icons in work. A debug build is debuggable, a
+// release one too (mygo build -debug).
+func (t *androidToolchain) gradle(ctx context.Context, c, dc *Config, dir, work, jniLibs string, debug bool, tasks ...string) error {
 	res := filepath.Join(work, "res")
 	os.RemoveAll(res)
 	hasIcon, err := androidIcons(dc, res)
@@ -481,7 +524,6 @@ func (t *androidToolchain) gradle(ctx context.Context, c, dc *Config, dir, work,
 	if err := copyResources(list, filepath.Join(assets, "resources")); err != nil {
 		return err
 	}
-	debug := slices.Contains(tasks, ":app:assembleDebug")
 	mods, err := c.phoneModules("android", debug)
 	if err != nil {
 		return err
@@ -503,6 +545,9 @@ func (t *androidToolchain) gradle(ctx context.Context, c, dc *Config, dir, work,
 	}
 	if hasIcon {
 		props["mygoIcon"] = "@mipmap/ic_launcher"
+	}
+	if debug {
+		props["mygoDebuggable"] = "true"
 	}
 	dc.Android.packagingProps(props)
 	if ks := dc.Android.Keystore; ks != "" {
@@ -563,18 +608,14 @@ func abisIn(jniLibs string) []string {
 // buildAndroid builds the app for Android: an .apk and an .aab for Google
 // Play, for every ABI, or one (android/arm64, android/arm, android/amd64).
 func buildAndroid(c *Config, opts buildOptions, arch string) ([]string, error) {
+	c = c.forAndroid()
 	t, err := newAndroidToolchain()
 	if err != nil {
 		return nil, err
 	}
-	var abis []string
-	for _, a := range androidABIs {
-		if arch == "" || arch == a.goarch || arch == a.abi {
-			abis = append(abis, a.abi)
-		}
-	}
-	if len(abis) == 0 {
-		return nil, fmt.Errorf("unknown Android architecture %q: arm64, arm or amd64", arch)
+	abis, err := c.Android.buildABIs(arch)
+	if err != nil {
+		return nil, err
 	}
 	dir := c.path(filepath.Join(".mygo", "android"))
 	if err := t.project(dir); err != nil {
@@ -595,11 +636,12 @@ func buildAndroid(c *Config, opts buildOptions, arch string) ([]string, error) {
 			}
 		}
 		tk.set("building the APK and the bundle (Gradle)")
-		return t.gradle(context.Background(), c, c, dir, work, jniLibs, ":app:assembleRelease", ":app:bundleRelease")
+		return t.gradle(context.Background(), c, c, dir, work, jniLibs, opts.debug, ":app:assembleRelease", ":app:bundleRelease")
 	}()
 	if err := tk.end(err, "Built for Android"); err != nil {
 		return nil, err
 	}
+	warnAPKPageSize(filepath.Join(dir, "app", "build", "outputs", "apk", "release", "app-release.apk"))
 	out := c.path(filepath.Join(c.Out, "android"))
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return nil, err
@@ -674,6 +716,9 @@ func (s *devSession) buildAndroidDev(ctx context.Context, c, dc *Config, t *task
 		return "", fmt.Errorf("adb: %v", err)
 	}
 	abi := strings.TrimSpace(string(abiOut))
+	if !dc.Android.allows(abi) {
+		return "", fmt.Errorf("%s is %s, which android.abis leaves out", s.device.name, abi)
+	}
 	dir := c.path(filepath.Join(".mygo", "android"))
 	if err := tc.project(dir); err != nil {
 		return "", err
@@ -703,14 +748,16 @@ func (s *devSession) buildAndroidDev(ctx context.Context, c, dc *Config, t *task
 	s.androidHost = key
 	s.installedOn = s.device.id
 	t.set("building the APK (Gradle)")
-	if err := tc.gradle(ctx, c, dc, dir, opts.work, jniLibs, ":app:assembleDebug"); err != nil {
+	if err := tc.gradle(ctx, c, dc, dir, opts.work, jniLibs, true, ":app:assembleDebug"); err != nil {
 		return "", err
 	}
 	apk := filepath.Join(stage, dc.slug()+".apk")
-	data, err := os.ReadFile(filepath.Join(dir, "app", "build", "outputs", "apk", "debug", "app-debug.apk"))
+	built := filepath.Join(dir, "app", "build", "outputs", "apk", "debug", "app-debug.apk")
+	data, err := os.ReadFile(built)
 	if err != nil {
 		return "", err
 	}
+	warnAPKPageSize(built)
 	if err := os.MkdirAll(apk, 0o755); err != nil {
 		return "", err
 	}

@@ -725,6 +725,9 @@ type state struct {
 	// invisible tells that the element showed nothing in the last frame,
 	// wherever it was: invisible, inert or hidden (InViewMargin).
 	invisible bool
+	// truncated tells that MaxLines or SingleLine cut the element's text
+	// in the last frame, or text inside it (Truncated).
+	truncated bool
 	// view is what InView and its kin read, once an element asks for it
 	// (watchView), for the frame that rebuilds the view when it changes.
 	view *viewWatch
@@ -779,6 +782,10 @@ type state struct {
 	// handleDoubleClick tells that the element, a DragWindow handle,
 	// takes its double click (WindowDoubleClicked).
 	handleDoubleClick bool
+	// passClick tells that the element, an EditableText outside a list,
+	// leaves the first click of a series to the interactive element
+	// around it, and takes the second, which makes its double click.
+	passClick bool
 	// activeDescendant is the element that has the keyboard focus while
 	// this one does (ActiveDescendant), 0 for none.
 	activeDescendant uint64
