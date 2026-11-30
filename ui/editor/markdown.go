@@ -44,6 +44,9 @@ func parseMarkdownLine(s string) (markdownLine, bool) {
 		return p, p.quote != ""
 	}
 	switch c := s[i]; {
+	case markdownBreak(s[i:]):
+		p.end = i
+		return p, p.quote != ""
 	case strings.ContainsRune("*+-", rune(c)) && i+1 < n && markdownSpace(s[i+1]):
 		start := i
 		i++
@@ -73,6 +76,24 @@ func parseMarkdownLine(s string) (markdownLine, bool) {
 	i += markdownSpaceLen(s, i)
 	p.end = i
 	return p, true
+}
+
+// markdownBreak reports whether s is a thematic break: three or more of
+// the same '*', '-' or '_', with only spaces or tabs between them.
+func markdownBreak(s string) bool {
+	if s == "" || !strings.ContainsRune("*-_", rune(s[0])) {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == s[0]:
+			n++
+		case !markdownSpace(s[i]):
+			return false
+		}
+	}
+	return n >= 3
 }
 
 // markdownSpaceLen returns the number of leading spaces or tabs in s[i:].
