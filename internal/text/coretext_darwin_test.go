@@ -564,8 +564,8 @@ func report(t *testing.T, text []rune, style Style, width float32, got, want []s
 // nothing (plain) takes a text off the kept typesetter onto windows, and
 // with keptLimit at 0 every text but plain Latin is.
 func TestCoreTextWindowedTypeset(t *testing.T) {
-	oldThreshold, oldKept := windowThreshold, keptLimit
-	defer func() { windowThreshold, keptLimit = oldThreshold, oldKept }()
+	oldThreshold, oldSize, oldKept := windowThreshold, windowSize, keptLimit
+	defer func() { windowThreshold, windowSize, keptLimit = oldThreshold, oldSize, oldKept }()
 	repeat := func(s string, n int) []rune {
 		r := []rune(s)
 		return []rune(strings.Repeat(s, (n+len(r)-1)/len(r)))[:n]
@@ -623,13 +623,14 @@ func TestCoreTextWindowedTypeset(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			windowThreshold, keptLimit = 1<<30, 1<<30
 			want := shapedWithWindows(t, c.text, c.style, c.spans, c.width, c.wholeWords)
-			windowThreshold, keptLimit = c.window, 0
+			windowThreshold, windowSize, keptLimit = c.window, c.window, 0
 			got := shapedWithWindows(t, c.text, c.style, c.spans, c.width, c.wholeWords)
 			if !sameShape(want, got) {
 				t.Fatalf("%d lines shaped over windows differ from %d lines shaped whole", len(got), len(want))
 			}
 			u16, _ := appendUTF16(nil, nil, c.text)
-			windowed := !keeps(c.text, len(u16), c.style, c.spans, c.width, false, c.wholeWords, c.style.Lang) && windowEligible(c.text, false)
+			from := windowsFrom(c.text, false)
+			windowed := !keeps(c.text, len(u16), c.style, c.spans, c.width, false, c.wholeWords, c.style.Lang) && from > 0 && len(u16) > from
 			if windowed != c.windowed {
 				t.Fatalf("windowed %v, want %v", windowed, c.windowed)
 			}
@@ -637,18 +638,38 @@ func TestCoreTextWindowedTypeset(t *testing.T) {
 	}
 }
 
-// TestCoreTextKeptRewrap wraps a long text kept across widths, as a window
-// being resized does, and holds each width's lines to those over windows,
-// which a span changing nothing takes the text to: the kept typesetter
-// past typesetterLimit lays the text out as short ones do.
-func TestCoreTextKeptRewrap(t *testing.T) {
+// TestCoreTextRewrap wraps long texts again at new widths, as a window
+// being resized does, and holds each width's lines to those of one
+// typesetter over the whole text, which past typesetterLimit lays it out
+// unbounded, as short texts are. A text keeps its typesetter across widths
+// when kept: plain Latin, which wrapKept wraps from its one line, and text
+// with East Asian or Indic text up to keptLimit. Other texts, whose line
+// breaks on one typesetter cost more the further they are, are kept up to
+// typesetterLimit and take windows past it.
+func TestCoreTextRewrap(t *testing.T) {
 	english := "The quick brown fox jumps over the lazy dog, while 42 typists in 1987 wrote flowing prose about kerning and type. "
+	curly := "The “quick” brown fox — jumps over the lazy dog’s 42 typists… in 1987, café naïve. "
+	cyrillic := "Съешь же ещё этих мягких французских булок, да выпей чаю, сказал наборщик в 1987 году. "
 	chinese := "长途综合对比卡片需要在一个超长段落里排版，中文没有空格，标点“如此”，数字123和English混排。"
+	devanagari := "ऋषियों को सताने वाले दुष्ट राक्षसों के राजा रावण का सर्वनाश करने वाले "
+	thai := "เป็นมนุษย์สุดประเสริฐเลิศคุณค่า กว่าบรรดาฝูงสัตว์เดรัจฉาน "
 	for _, c := range []struct {
 		name string
 		text string
 		n    int
-	}{{"english", english, 14000}, {"english_long", english, 40000}, {"chinese", chinese, 14000}, {"mixed", english + chinese, 14000}} {
+		kept bool
+	}{
+		{"english", english, 14000, true},
+		{"english_long", english, 40000, true},
+		{"chinese", chinese, 14000, true},
+		{"chinese_long", chinese, 40000, false},
+		{"mixed", english + chinese, 14000, true},
+		{"curly_short", curly, 8000, true},
+		{"curly", curly, 14000, false},
+		{"cyrillic", cyrillic, 14000, false},
+		{"thai", thai, 14000, false},
+		{"devanagari", devanagari, 14000, true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := []rune(strings.Repeat(c.text, c.n/len([]rune(c.text))+1))[:c.n]
 			s := newSystem()
@@ -658,20 +679,56 @@ func TestCoreTextKeptRewrap(t *testing.T) {
 			for _, width := range []float32{400, 300, 517, 400} {
 				e.resetScratch()
 				got := cloneLines(e.shape(r, Style{Size: 14}, nil, width, false, false))
-				if len(e.typesetters) != 1 {
-					t.Fatalf("%d typesetters kept, want 1", len(e.typesetters))
+				if kept := len(e.typesetters) == 1; kept != c.kept || len(e.typesetters) > 1 {
+					t.Fatalf("%d typesetters kept, want kept %v", len(e.typesetters), c.kept)
 				}
-				want := shapedWithWindows(t, r, Style{Size: 14}, []Span{{End: 1 << 30}}, width, false)
+				want := shapedOnOne(t, r, width)
 				if len(got) != len(want) {
-					t.Fatalf("at %v, %d lines kept, %d over windows", width, len(got), len(want))
+					t.Fatalf("at %v, %d lines, %d on one typesetter", width, len(got), len(want))
 				}
 				for i := range got {
 					if !sameLine(got[i], want[i]) {
-						t.Fatalf("at %v, line %d [%d,%d) kept differs from [%d,%d) over windows", width, i, got[i].start, got[i].end, want[i].start, want[i].end)
+						t.Fatalf("at %v, line %d [%d,%d) differs from [%d,%d) on one typesetter", width, i, got[i].start, got[i].end, want[i].start, want[i].end)
 					}
 				}
 			}
 		})
+	}
+}
+
+// shapedOnOne shapes text at width on one typesetter, not kept: a span
+// changing nothing keeps it from being kept, and windows are off.
+func shapedOnOne(t *testing.T, text []rune, width float32) []shapedLine {
+	t.Helper()
+	old := windowThreshold
+	windowThreshold = 1 << 30
+	defer func() { windowThreshold = old }()
+	return shapedWithWindows(t, text, Style{Size: 14}, []Span{{End: 1 << 30}}, width, false)
+}
+
+// TestCoreTextWindowsFrom checks where paragraphs that are not kept take
+// windows: past windowThreshold, or past typesetterLimit with East Asian
+// text in them, punctuation included; never right-to-left ones.
+func TestCoreTextWindowsFrom(t *testing.T) {
+	for _, c := range []struct {
+		text string
+		rtl  bool
+		want int
+	}{
+		{"plain text", false, windowThreshold},
+		{"“curly” — Съешь ① → ♪ 😀 ก", false, windowThreshold},
+		{"हिन्दी and ગુજરાતી", false, windowThreshold},
+		{"text with 中文", false, typesetterLimit},
+		{"text with a fullwidth comma，", false, typesetterLimit},
+		{"かな and 한글", false, typesetterLimit},
+		{"text with 𠀀", false, typesetterLimit},
+		{"text with مرحبا", false, 0},
+		{"中文 with \u202e", false, 0},
+		{"plain text", true, 0},
+	} {
+		if got := windowsFrom([]rune(c.text), c.rtl); got != c.want {
+			t.Errorf("windowsFrom(%q, %v) = %d, want %d", c.text, c.rtl, got, c.want)
+		}
 	}
 }
 

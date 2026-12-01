@@ -1083,9 +1083,11 @@ func (e *coreText) shapeText(text []rune, style Style, spans []Span, width float
 	// A long text that is not kept is wrapped anew at each width: over
 	// windows, rather than one typesetter whose line breaks cost more the
 	// further they are.
-	if width > 0 && !keep && n > windowThreshold && windowEligible(text, rtl) {
-		if lines, ok := e.typesetWindowed(font, u16, index, text, style, spans, width, wholeWords, lang); ok {
-			return lines
+	if width > 0 && !keep && n > windowThreshold {
+		if from := windowsFrom(text, rtl); from > 0 && n > from {
+			if lines, ok := e.typesetWindowed(font, u16, index, text, style, spans, width, wholeWords, lang); ok {
+				return lines
+			}
 		}
 	}
 	if len(spans) > 0 {
@@ -1138,16 +1140,30 @@ func (e *coreText) shapeText(text []rune, style Style, spans []Span, width float
 // A typesetter holds the shaping of its text, whatever the width, so a text
 // wrapped again at another width needs only new line breaks. Keeping it is
 // for text wrapping: a line that does not wrap has one layout, and the text
-// of a list or a dashboard comes and goes. Past typesetterLimit, a
-// typesetter that lays a text out right takes longer to make the longer its
-// text, quadratically in Han and kana, but for plain Latin text, which
-// wrapKept wraps at each width from its one line: other texts past
-// keptLimit take windows instead, but for those windows do not take.
+// of a list or a dashboard comes and goes.
+//
+// New line breaks are not always cheap, though. Without East Asian text,
+// Core Text breaks a line in time growing with how far into its typesetter
+// the line starts, so a long text re-wrapped on its kept typesetter costs
+// more at each width than over windows, whose typesetters are short: such
+// a text is kept up to typesetterLimit (macOS 27, at each new width:
+// English with curly quotes, Cyrillic, Thai, Myanmar, Khmer, 30000 units:
+// 60–315 ms kept, 20–115 ms over windows). Plain Latin text, which
+// wrapKept wraps from its one line, is kept at any length, as is text
+// windows do not take (windowScripts). Text with East Asian text, broken
+// in time linear in its length, or with the scripts of India, whose
+// shaping costs more than its breaks, is kept up to keptLimit (Devanagari,
+// Bengali, Tamil, Telugu, 14000 units: 27 ms kept, 38–56 ms over windows;
+// even at 30000).
 func keeps(text []rune, n int, style Style, spans []Span, width float32, rtl, wholeWords bool, lang string) bool {
 	if width <= 0 || len(spans) > 0 || style.tabStop > 0 {
 		return false
 	}
-	return n <= keptLimit || plainLatin(text) && wrapsWhole(style, rtl, wholeWords, lang) || !windowEligible(text, rtl)
+	if n <= min(keptLimit, typesetterLimit) || plainLatin(text) && wrapsWhole(style, rtl, wholeWords, lang) {
+		return true
+	}
+	windows, eastAsian, indic := windowScripts(text, rtl)
+	return !windows || (eastAsian || indic) && n <= keptLimit
 }
 
 // wrapsWhole reports whether a kept text of plain Latin, in style, may be
@@ -1171,28 +1187,82 @@ func (e *coreText) wordBreaks(text []rune, style Style, spans []Span, wholeWords
 	return breaks, keepWords
 }
 
-// windowEligible reports whether a long paragraph may be broken over
-// bounded typesetters. Core Text shapes a line from the text around it,
-// which a window holds, but resolves the direction of runes over the
-// whole paragraph: right-to-left letters and directional controls keep it
-// whole.
-func windowEligible(text []rune, rtl bool) bool {
+// windowScripts reports whether a long paragraph may be broken over
+// bounded typesetters, and whether it holds East Asian text (isEastAsian)
+// or text of the scripts of India, from Devanagari to Sinhala (indic).
+// Core Text shapes a line from the text around it, which a window holds,
+// but resolves the direction of runes over the whole paragraph:
+// right-to-left letters and directional controls keep it whole.
+func windowScripts(text []rune, rtl bool) (windows, eastAsian, indic bool) {
 	if rtl {
-		return false
+		return false, false, false
 	}
 	for _, r := range text {
-		if r >= 0x0590 && unicode.In(r, unicode.Hebrew, unicode.Arabic, unicode.Syriac, unicode.Thaana, unicode.Nko, unicode.Samaritan, unicode.Mandaic, unicode.Adlam, unicode.Bidi_Control) {
-			return false
+		switch {
+		case r < 0x0590:
+		case r >= 0x0900 && r <= 0x0DFF:
+			indic = true
+		case isEastAsian(r):
+			eastAsian = true
+		case unicode.In(r, unicode.Hebrew, unicode.Arabic, unicode.Syriac, unicode.Thaana, unicode.Nko, unicode.Samaritan, unicode.Mandaic, unicode.Adlam, unicode.Bidi_Control):
+			return false, false, false
 		}
 	}
-	return true
+	return true, eastAsian, indic
+}
+
+// isEastAsian reports whether r is of the scripts of China, Japan and
+// Korea or their punctuation and fullwidth forms: Han, kana, Hangul,
+// Bopomofo, Yi. One of them in a paragraph has Core Text break its lines in
+// time linear in its length (macOS 27), where Latin, Cyrillic, Thai or
+// Devanagari text, emoji or symbols alone take time growing with how far
+// each line starts.
+func isEastAsian(r rune) bool {
+	switch {
+	case r < 0x1100:
+		return false
+	case r <= 0x11FF, // Hangul Jamo
+		r >= 0x2E80 && r <= 0xA4CF,   // CJK radicals and punctuation to Yi
+		r >= 0xA960 && r <= 0xA97F,   // Hangul Jamo Extended-A
+		r >= 0xAC00 && r <= 0xD7FF,   // Hangul syllables
+		r >= 0xF900 && r <= 0xFAFF,   // CJK compatibility ideographs
+		r >= 0xFE30 && r <= 0xFE4F,   // CJK compatibility forms
+		r >= 0xFF00 && r <= 0xFFEF,   // halfwidth and fullwidth forms
+		r >= 0x1B000 && r <= 0x1B2FF, // kana supplements, Nüshu
+		r >= 0x20000 && r <= 0x3FFFF: // CJK ideographs, extensions B on
+		return true
+	}
+	return false
+}
+
+// windowsFrom returns the length in UTF-16 units past which a paragraph
+// that is not kept takes windows, or 0 when windows do not take it.
+func windowsFrom(text []rune, rtl bool) int {
+	windows, eastAsian, _ := windowScripts(text, rtl)
+	switch {
+	case !windows:
+		return 0
+	case eastAsian:
+		return max(windowThreshold, typesetterLimit)
+	}
+	return windowThreshold
 }
 
 // windowThreshold is the length in UTF-16 units past which a paragraph
-// that is not kept takes bounded typesetters, and the room each of them
-// sees past the line it starts at. Past about 4096 units, windows wrap
-// text of spans faster than one typesetter, English or Chinese.
-var windowThreshold = 4096
+// that is not kept, and holds no East Asian text, takes windows: one
+// typesetter breaks its lines in time quadratic in its length. Windows
+// wrap such text with spans faster from about 4600 units: Latin, Cyrillic
+// and Thai text is 9–25% slower over windows at 4200 units, as fast to 7%
+// faster at 5000, 11–13% faster at 6000, 2.8× at 28000 (macOS 27). A
+// paragraph with East Asian text takes windows only past typesetterLimit:
+// it is broken in linear time, mostly 10–20% faster on one typesetter at
+// any length on macOS 27, but past typesetterLimit that typesetter must
+// lay text out unbounded, which takes time quadratic in Han and kana on
+// macOS 26.
+var windowThreshold = 5000
+
+// windowSize is the room a window sees past the line it starts at.
+var windowSize = 4096
 
 // typesetterLimit is the longest text, in UTF-16 units, that a typesetter
 // lays out as it lays out a short one. Over a longer text Core Text, but
@@ -1201,10 +1271,11 @@ var windowThreshold = 4096
 // 26, as AppKit does not. A window stays within it.
 const typesetterLimit = 10240
 
-// keptLimit is the longest text, in UTF-16 units, but for plain Latin text,
-// whose typesetter is kept (keeps). 32000 units of Chinese take about 70 ms
-// to wrap first on a kept typesetter and 18 ms at each width after, 34 ms
-// each over windows; 50000 take 157 ms first.
+// keptLimit is the longest text with East Asian or Indic text, in UTF-16
+// units, whose typesetter is kept (keeps); other texts are kept up to
+// typesetterLimit, or keptLimit when lower. On macOS 26, 32000 units of
+// Chinese take about 70 ms to wrap first on a kept typesetter and 18 ms at
+// each width after, 34 ms each over windows; 50000 take 157 ms first.
 var keptLimit = 1 << 15
 
 // typesetWindowed breaks a long left-to-right paragraph over bounded
@@ -1229,7 +1300,7 @@ func (e *coreText) typesetWindowed(font uintptr, u16 []uint16, index []int, text
 	// The window's typesetter holds the text from before, at the start
 	// of the line kept last, and shapes lines from start on.
 	before := 0
-	for start, size := 0, windowThreshold; start < len(u16); {
+	for start, size := 0, windowSize; start < len(u16); {
 		end := min(start+size, len(u16))
 		if end-before > typesetterLimit {
 			return nil, false
@@ -1266,7 +1337,7 @@ func (e *coreText) typesetWindowed(font uintptr, u16 []uint16, index []int, text
 				continue
 			}
 			winLines = winLines[:len(winLines)-1]
-			size = windowThreshold
+			size = windowSize
 		}
 		for _, l := range winLines {
 			lines = append(lines, cloneShapedLine(l))
