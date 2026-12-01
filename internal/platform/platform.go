@@ -16,14 +16,39 @@ import (
 	"github.com/egoist/mygo/transfer"
 )
 
+// ErrDownloadCanceled is the cause a download the app canceled ends with;
+// mygo.ErrDownloadCanceled equals it, so a backend reports the cancel with
+// it and the core does not wrap it twice.
+var ErrDownloadCanceled error = DownloadError("mygo: download canceled")
+
+// ErrNoDownload is what download controls (DownloadAction) return for a
+// download that is not running.
+var ErrNoDownload error = DownloadError("mygo: no such download in progress")
+
+// DownloadError is an error of downloads: a type, so that its values are
+// static data rather than what every app's initialization makes.
+type DownloadError string
+
+func (e DownloadError) Error() string { return string(e) }
+
 // ErrUnsupported is returned by features the current backend cannot provide.
 // It is errors.ErrUnsupported too (errors.Is), which apps check.
 var ErrUnsupported error = unsupportedError{}
+
+// Unsupported returns ErrUnsupported in a backend's own words, a browser's
+// or a phone's: Error reports message, and errors.Is matches it as
+// ErrUnsupported and errors.ErrUnsupported.
+func Unsupported(message string) error { return unsupportedMessage(message) }
 
 type unsupportedError struct{}
 
 func (unsupportedError) Error() string        { return "not supported on this platform" }
 func (unsupportedError) Is(target error) bool { return target == errors.ErrUnsupported }
+
+type unsupportedMessage string
+
+func (e unsupportedMessage) Error() string { return string(e) }
+func (unsupportedMessage) Unwrap() error   { return ErrUnsupported }
 
 // ErrNavigated is what CallAsyncFunction fails with when the document the
 // body ran in went away before it answered, and what Page.Eval returns
@@ -452,6 +477,9 @@ type WindowOptions struct {
 	HasShadow      bool
 	Frameless      bool
 	Transparent    bool
+	// ConsumeActivationClick withholds the activation press from a
+	// window's content (macOS, Windows). Other platforms ignore it.
+	ConsumeActivationClick bool
 	// BackgroundColor is painted before the page renders; nil keeps the
 	// platform default.
 	BackgroundColor *Color
@@ -473,7 +501,8 @@ type WindowOptions struct {
 	VibrancyTint *Color
 	// CornerRadius rounds a frameless window's corners, in DIPs: its
 	// content and material are cut to them (macOS), or the system rounds
-	// it with its own corners (Windows 11).
+	// it with its own corners (Windows 11). On macOS a titled window's
+	// corners are drawn by the system at it.
 	CornerRadius int
 	Opacity      float64
 	Parent       Window
@@ -686,6 +715,9 @@ type Window interface {
 	// "paused" or "error", value between 0 and 1.
 	SetProgressBar(state string, value float64)
 	FlashFrame(flash bool)
+	// SetAspectRatio keeps the window's content at width/height ratio
+	// while the user resizes it; 0 removes the constraint.
+	SetAspectRatio(ratio float64)
 	SetSkipTaskbar(v bool)
 	SetVisibleOnAllWorkspaces(v bool)
 	// SetIcon sets the window icon from a PNG image; nil restores the
@@ -816,6 +848,32 @@ type Page interface {
 	DroppedFiles() []string
 	Print()
 }
+
+// DownloadProgress reports how far the download of url saved at path
+// got, which the handler h of its page heard of, total 0 when unknown: the
+// function a backend's LinkDownloadControls is given (DownloadAction).
+type DownloadProgress func(h WindowHandler, url, path string, received, total int64)
+
+// DownloadAction is what a backend's download controls do to the download
+// of a page: the function its LinkDownloadControls returns, given the
+// function that reports progress (DownloadProgress), neither of which a
+// backend method or WindowHandler reaches, so that apps that never
+// control a download link none of them. It controls the download of url
+// saved at path, which DownloadStarted reported; pausing and resuming
+// return ErrUnsupported where the engine cannot pause (WKWebView,
+// WebKitGTK), and it returns ErrNoDownload when no such download is
+// running.
+type DownloadAction int
+
+const (
+	DownloadPause DownloadAction = iota
+	DownloadResume
+	DownloadCancel
+	// DownloadWatch has the backend report the download's progress
+	// (DownloadProgress) from then on, once: backends
+	// report none of a download nobody watches.
+	DownloadWatch
+)
 
 // CaptureKind is a kind of device a page captures (Page.CaptureState).
 type CaptureKind int
@@ -1043,7 +1101,10 @@ type WindowHandler interface {
 	// takes the files where they are, for KeyPressed whether it took
 	// the key itself, which the system then leaves alone (Windows opens no
 	// menu for Alt and the key), for TextComposition whether it took the
-	// composition, which the input method gives up otherwise (macOS), and
+	// composition, which the input method gives up otherwise (macOS), for
+	// PointerScroll whether the content scrolled or a handler took it
+	// (with Swipe, whether a handler took it or the content scrolled
+	// sideways), and
 	// for SurfaceCommandEnabled whether the command would act; it returns
 	// false for other events.
 	SurfaceEvent(ev SurfaceEvent) bool
@@ -1090,11 +1151,35 @@ type SchemeRequest struct {
 	// not import net/http, which builds for browsers leave out: values of
 	// either type assign to the other.
 	Header map[string][]string
-	// Body is nil for requests without a body.
+	// Body is nil for requests without a body. Backends, which hold the
+	// whole body, pass it as BytesBody, whose length becomes the
+	// request's ContentLength.
 	Body io.ReadCloser
 	// Responder methods must be called on the main thread, Respond first.
 	Responder SchemeResponder
 }
+
+// BytesBody is a SchemeRequest's body held in memory. Its Len tells the
+// request's ContentLength, which io.NopCloser would hide: handlers that
+// trust it, as httputil.ReverseProxy, would drop the body. It has only
+// Read, Len and Close, which every app keeps (a bytes.Reader's other
+// methods would grow apps by 8 KB).
+func BytesBody(b []byte) io.ReadCloser { return &bytesBody{b} }
+
+type bytesBody struct{ b []byte }
+
+func (r *bytesBody) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b)
+	r.b = r.b[n:]
+	return n, nil
+}
+
+func (r *bytesBody) Len() int { return len(r.b) }
+
+func (*bytesBody) Close() error { return nil }
 
 // SchemeResponder delivers a custom protocol response to the webview.
 type SchemeResponder interface {
@@ -1375,7 +1460,8 @@ type Preferences struct {
 	// has none.
 	Accent Color
 	// ReduceMotion asks for less motion: macOS's Reduce Motion, Windows's
-	// animation effects and GNOME's animations turned off.
+	// animation effects, GNOME's animations turned off and KDE's Instant
+	// animation speed.
 	ReduceMotion bool
 	// ReduceTransparency asks for opaque surfaces in place of translucent
 	// ones: macOS's Reduce Transparency, Windows's transparency effects
@@ -1438,8 +1524,9 @@ type Power interface {
 	// sleeping while idle until release is called.
 	KeepAwake(display bool, reason string) (release func())
 	// KeepRunning keeps the system from slowing the app down while none
-	// of its windows shows, as macOS's App Nap does, until release is
-	// called; it leaves the system free to sleep when idle.
+	// of its windows shows, as macOS's App Nap and Windows' power
+	// throttling do, until release is called; it leaves the system free
+	// to sleep when idle.
 	KeepRunning(reason string) (release func())
 	OnBattery() bool
 	IdleTime() time.Duration
@@ -1683,6 +1770,7 @@ type Tab struct {
 type TabBar interface {
 	Select(i int)
 	SetBadge(i int, badge string)
+	SetTitle(i int, title string)
 	Close()
 }
 

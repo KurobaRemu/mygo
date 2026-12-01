@@ -25,10 +25,12 @@ type State struct {
 	// 1.5 when 0.
 	LineHeight float32
 	// TabSize is how many columns a tab and a level of indentation take:
-	// the language's, else 4, when 0.
+	// the language's, else 4, when 0 — with IndentDetect, the step the
+	// text's own lines take, when they take it with spaces.
 	TabSize int
 	// Indent says whether indenting inserts tabs or spaces: as the
-	// language's files usually do (Go's tabs) by default.
+	// language's files usually do (Go's tabs) by default, or as the text
+	// itself is indented, with IndentDetect.
 	Indent IndentStyle
 	// SoftWrap wraps lines at the editor's width, or at WrapColumn
 	// columns when narrower.
@@ -37,6 +39,10 @@ type State struct {
 	// LineNumbers shows the numbers of lines in the gutter, absolute by
 	// default.
 	LineNumbers LineNumbers
+	// GutterDigits is the minimum number of digits reserved for line numbers.
+	// Values below three use the default of three. The gutter still grows
+	// when line numbers need more digits.
+	GutterDigits int
 	// ReadOnly makes the text selectable and copyable, not editable.
 	ReadOnly bool
 	// Whitespace says where spaces and tabs show as dots and arrows:
@@ -62,9 +68,9 @@ type State struct {
 	NoFolding bool
 	// NoActiveLine stops highlighting the lines with a caret.
 	NoActiveLine bool
-	// CursorShape is the shape of the carets: bars by default, or blocks
-	// over the character after them, as Vim's normal mode has, or
-	// underlines, as its pending operators do.
+	// CursorShape is the shape of the carets: bars by default, blocks
+	// over the character after them, as Vim's normal mode has,
+	// underlines, as its pending operators do, or none to hide them.
 	CursorShape CursorShape
 	// FitContent makes the editor as high as its lines, to show in a
 	// scroll view or a list, rather than scrolling them itself. The
@@ -186,6 +192,12 @@ const (
 	IndentAuto IndentStyle = iota
 	IndentSpaces
 	IndentTabs
+	// IndentDetect indents as the text's own lines do, as DetectIndent
+	// reads them, and as the language's files do when none of them is
+	// indented, or when the language writes its files with tabs and the
+	// text only leans to spaces. The text is read when the buffer is set,
+	// not on every edit.
+	IndentDetect
 )
 
 // LineNumbers is how the gutter numbers lines.
@@ -224,6 +236,9 @@ const (
 	CursorBlock
 	// CursorUnderline underlines the character after the caret.
 	CursorUnderline
+	// CursorNone hides the carets without arming the blink timer, as
+	// when the app draws its own carets over the editor.
+	CursorNone
 )
 
 // GutterMark marks a line in the gutter.
@@ -267,7 +282,7 @@ func (st *State) options() options {
 		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, diffBase: st.DiffBase, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
 		hoverDelay: st.HoverDelay, noPointerHover: st.NoPointerHover,
 		noDefinitionClick: st.NoDefinitionClick, noDefinitionLink: st.NoDefinitionLink,
-		onGutterClick: st.OnGutterClick, contextMenu: st.ContextMenu, onInput: st.OnInput, noInputMethod: st.NoInputMethod, minDigits: 3,
+		onGutterClick: st.OnGutterClick, contextMenu: st.ContextMenu, onInput: st.OnInput, noInputMethod: st.NoInputMethod, minDigits: max(3, st.GutterDigits),
 		renderFindBar: st.RenderFindBar, renderGoToLine: st.RenderGoToLine,
 		renderCompletions: st.RenderCompletions, renderHover: st.RenderHover,
 	}
@@ -328,7 +343,7 @@ func (st *State) SelectedText() string {
 // Insert replaces each selection with text, as typing or pasting it.
 func (st *State) Insert(text string) {
 	st.ensure()
-	st.ed.retry(func() bool { st.ed.paste(text); return true })
+	st.ed.retry(func() bool { st.ed.paste(text, false); return true })
 }
 
 // Run runs a command as its key would, and reports whether it did
@@ -348,9 +363,12 @@ func (st *State) GoTo(p Pos) {
 	st.ed.askRevealNow(off)
 }
 
-// ScrollTo scrolls a line to the top of the editor.
+// ScrollTo scrolls a line to the top of the editor. The position asked
+// for stands, as SetScrollY's does, though the editor is there already:
+// it drops a pending reveal of the selections.
 func (st *State) ScrollTo(line int) {
 	st.ensure()
+	st.ed.reveal = revealNone
 	st.ed.setScroll(st.ed.view.heights.top(line))
 }
 
@@ -361,6 +379,7 @@ func (st *State) ScrollY() float64 { return st.ed.scrollY }
 
 func (st *State) SetScrollY(y float64) {
 	st.ensure()
+	st.ed.reveal = revealNone
 	st.ed.setScroll(y)
 }
 
@@ -381,6 +400,13 @@ func (st *State) LineTop(line int) float64 {
 	st.ensure()
 	return st.ed.view.heights.top(line)
 }
+
+// TextX returns where the text starts in the editor's box, right of the
+// gutter, in DIPs, as the last frame laid it out. Unlike a Rect, it stays
+// as the text scrolls sideways: what belongs to a line rather than to a
+// place in it, as a mark beside its number, is drawn left of TextX at the
+// Y of the line's Rect.
+func (st *State) TextX() float32 { return st.ed.textX }
 
 // Rect returns where the caret at byte offset off shows, in DIPs from the
 // top left of the editor's box, as the last frame laid it out, and whether

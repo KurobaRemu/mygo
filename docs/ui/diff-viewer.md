@@ -41,8 +41,10 @@ go on as usual, the diff catching up with them once it arrives; an edit of
 `Old` starts the comparison again.
 
 An empty text has no lines, as `git diff` counts them: the side of a file
-added or deleted, or emptied, shows no line numbers, and its gutter selects
-no line and offers no button. A text's lines end at its final newline, as
+added or deleted, or emptied, shows no line, unless the diff is `Editable`,
+where typing starts on the one it shows, no line numbers, and its gutter
+selects no line and offers no button; the diff is as high as the other
+side's lines. A text's lines end at its final newline, as
 git's do: a diff that isn't `Editable` leaves out the empty line an editor
 starts after it, which no separator counts, while an editable one shows it,
 as typing there adds a line.
@@ -130,7 +132,11 @@ keystroke. Cmd+F8 and Shift+Cmd+F8 go to the next and previous changes
 - `LineSelection` lets the numbers of lines be clicked, and dragged or
   Shift-clicked, to select lines, which `OnLineSelection` reports and
   `SelectedLines` and `SetSelectedLines` read and set, as a link to lines
-  of a review does.
+  of a review does. A drag selects from the line pressed to the one under
+  the pointer, on the side it started on, and scrolls the view while it is
+  held above or below it. `OnLineSelection` reports each change as the
+  drag goes; `DraggingLines` reports the drag, so that an app staging the
+  lines, say, acts once it is released.
 - `OnGutterButton` shows a + on the gutter of the line under the pointer,
   as to comment on it, and is called with the line when it is clicked.
 - `Annotations` leave room under lines for what `RenderAnnotation` builds
@@ -205,8 +211,10 @@ ui.Row(c).Fill().Children(func() {
 		scale = float64(r.H) / max(d.LineTop(editor.DiffNew, d.New.LineCount()), 1)
 		at := func(y float64) float32 { return r.Y + float32(y*scale) }
 		for _, h := range d.Hunks() {
-			top := at(d.LineTop(editor.DiffNew, h.NewStart))
-			bottom := at(d.LineTop(editor.DiffNew, max(h.NewEnd, h.NewStart+1)))
+			// A change's rows on both sides: in a unified view, its deleted
+			// lines above its new ones, as a file deleted is all deleted lines.
+			top := at(min(d.LineTop(editor.DiffOld, h.OldStart), d.LineTop(editor.DiffNew, h.NewStart)))
+			bottom := at(max(d.LineTop(editor.DiffOld, h.OldEnd), d.LineTop(editor.DiffNew, h.NewEnd)))
 			p.Fill(ui.Rect{X: r.X, Y: top, W: r.W, H: max(bottom-top, 2)}, app.changeColor, 0)
 		}
 		view := ui.Rect{X: r.X, Y: at(d.ScrollY()), W: r.W, H: float32(d.ViewportHeight() * scale)}
@@ -314,6 +322,30 @@ if err := d.SetPatchFiles(f, old, new); err != nil {
 	d.SetPatch(f) // the files moved on since the patch: show its hunks
 }
 ```
+
+A patch is written as it is read: `FilePatch.Format` prints one as the text
+of a unified diff, and `FormatPatch` prints a change's files one after
+another, which `ParsePatch` reads back as them. `DiffPatch(oldName, newName,
+old, new)` makes one from two texts, with the three lines of context around
+each change that `git diff` shows, the changes closer than that as one hunk,
+and a `\ No newline at end of file` line where a text ends without one. A
+text that ends with a newline on one side only has its last line written out
+again, even where the text of it did not change, as git writes it: a marker
+after a context line would say that neither side ends with a newline. So an
+app that has edited a file can hand the change on as a patch, to `git apply`
+or to another tool:
+
+```go
+p := editor.DiffPatch("notes.md", "notes.md", before, after)
+if err := os.WriteFile("notes.patch", []byte(p.Format()), 0o644); err != nil {
+	return err
+}
+```
+
+What a `FilePatch` doesn't hold, `Format` cannot write: the `index` line of
+the change's blob hashes, and the contents of a binary change, which a patch
+names rather than carries. Hunks read from git's output keep their section
+text; `DiffPatch` writes none, two texts having no function to name.
 
 ## Accessibility
 

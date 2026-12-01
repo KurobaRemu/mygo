@@ -63,6 +63,14 @@ func TestMain(m *testing.M) {
 	}
 	fb = fake.New()
 	backendOnce.Do(func() { theBackend = fb })
+	// The fake backend's download controls, which record what they do.
+	linkNativeDownloadControls = func(platform.DownloadProgress) func(platform.Page, string, string, platform.DownloadAction) error {
+		return func(p platform.Page, url, path string, action platform.DownloadAction) error {
+			return p.(interface {
+				ControlDownload(url, path string, action platform.DownloadAction) error
+			}).ControlDownload(url, path, action)
+		}
+	}
 	if os.Getenv("MYGO_TEST_STUCK_QUIT") == "1" {
 		stuckQuit()
 	}
@@ -83,9 +91,15 @@ func TestMain(m *testing.M) {
 	App.SetName("MyGoTest")
 	// Keep running when tests close their windows.
 	App.OnWindowAllClosed(func() {})
-	App.WhenReady(func() {
-		go func() { os.Exit(m.Run()) }()
-	})
+	if ext := os.Getenv("MYGO_TEST_FILE_EXTENSION"); ext != "" {
+		App.SetFileExtensions(ext)
+		App.OnOpenFile(func(path string) { fmt.Println(path) })
+		whenLaunched(func() { os.Exit(0) })
+	} else {
+		App.WhenReady(func() {
+			go func() { os.Exit(m.Run()) }()
+		})
+	}
 	if err := App.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -97,11 +111,17 @@ func testWindow(t *testing.T, opts WindowOptions) (*Window, *fake.Window) {
 	t.Helper()
 	w := NewWindow(opts)
 	t.Cleanup(w.Destroy)
-	wins := fb.Windows()
-	fw := wins[len(wins)-1]
+	fw := fakeWindow(w)
 	// Like a page loaded with LoadHTML.
 	onMain(func() { fw.H.NavigationCommitted("about:blank") })
 	return w, fw
+}
+
+// fakeWindow returns the fake native window of w. Not the backend's last
+// window: what a test before left running, as a document it had opened,
+// can create one at any time.
+func fakeWindow(w *Window) *fake.Window {
+	return onMainValue(func() *fake.Window { return w.native.(*fake.Window) })
 }
 
 // readyWindow is testWindow for a window whose page is loaded.
@@ -296,6 +316,21 @@ func TestInputRegion(t *testing.T) {
 	}
 }
 
+func TestWindowPosition(t *testing.T) {
+	_, fw := testWindow(t, WindowOptions{Position: &Point{}})
+	if o := fw.Opts; o.X != 0 || o.Y != 0 || o.Center {
+		t.Errorf("at %d,%d, centered %v; want 0,0 as given", o.X, o.Y, o.Center)
+	}
+	_, fw = testWindow(t, WindowOptions{X: 10, Y: 20, Position: &Point{X: 30, Y: 40}})
+	if o := fw.Opts; o.X != 30 || o.Y != 40 || o.Center {
+		t.Errorf("at %d,%d, centered %v; want Position over X and Y", o.X, o.Y, o.Center)
+	}
+	_, fw = testWindow(t, WindowOptions{})
+	if o := fw.Opts; !o.Center {
+		t.Error("the zero value is not centered")
+	}
+}
+
 func TestWindowOptions(t *testing.T) {
 	parent, _ := testWindow(t, WindowOptions{})
 	_, fw := testWindow(t, WindowOptions{
@@ -323,6 +358,15 @@ func TestWindowOptions(t *testing.T) {
 	}
 	if fw.URL() != "https://example.com/" {
 		t.Errorf("URL not loaded: %q", fw.URL())
+	}
+}
+
+func TestConsumeActivationClickOption(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		_, fw := testWindow(t, WindowOptions{ConsumeActivationClick: enabled})
+		if fw.Opts.ConsumeActivationClick != enabled {
+			t.Errorf("ConsumeActivationClick = %v, want %v", fw.Opts.ConsumeActivationClick, enabled)
+		}
 	}
 }
 
@@ -1061,6 +1105,39 @@ func TestChannelsClosedAtOnce(t *testing.T) {
 	}
 }
 
+// A call the page may cancel with a signal streams through its channels,
+// and canceling it cancels the method's context.
+func TestChannelsOfACancelableCall(t *testing.T) {
+	s := &streamer{sent: make(chan error, 16), stopped: make(chan error, 1)}
+	bindForTest(t, "Stream", s)
+	_, fw := testWindow(t, WindowOptions{})
+
+	page(fw, `{"t":"call","id":1,"k":"tok","m":"Stream.Count","a":[2,7],"cancel":true}`)
+	reply := received(t, fw, func(m map[string]any) bool { return m["t"] == "reply" && m["id"] == float64(1) })
+	if reply["ok"] != true {
+		t.Fatalf("a cancelable call could not send on its channel: %v", reply)
+	}
+	var got []any
+	for _, m := range pageMessages(t, fw) {
+		if m["t"] == "chan" && m["c"] == float64(7) && m["end"] != true {
+			got = append(got, m["p"])
+		}
+	}
+	if len(got) != 2 {
+		t.Errorf("page received %v, want [0 1]", got)
+	}
+
+	page(fw, `{"t":"call","id":2,"k":"tok","m":"Stream.Wait","a":[8],"cancel":true}`)
+	received(t, fw, func(m map[string]any) bool { return m["c"] == float64(8) && m["p"] == "ready" })
+	page(fw, `{"t":"cancel","id":2,"k":"tok"}`)
+	if err := wait.For(t, "the call to be canceled", s.stopped); !errors.Is(err, context.Canceled) {
+		t.Errorf("call context: %v", err)
+	}
+	if err := wait.For(t, "the late send", s.sent); !errors.Is(err, ErrChannelClosed) {
+		t.Errorf("Send after the call was canceled = %v", err)
+	}
+}
+
 type badStreams struct{}
 
 func (badStreams) Result() *Channel[int]            { return nil }
@@ -1381,7 +1458,12 @@ func TestEvalAfterQuit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	for _, want := range []string{"while stopping: " + errLoopStopped.Error() + "\n", "stopped: " + errDestroyed.Error() + "\n"} {
+	for _, want := range []string{
+		"while stopping: " + errLoopStopped.Error() + "\n",
+		"stopped: " + errDestroyed.Error() + "\n",
+		"capture while stopping: " + errLoopStopped.Error() + "\n",
+		"capture stopped: " + errDestroyed.Error() + "\n",
+	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("no %q in:\n%s", want, out)
 		}
@@ -1400,6 +1482,8 @@ func evalAfterQuit() {
 		}
 		_, err := w.Page().Eval("1")
 		fmt.Printf("%s: %v\n", when, err)
+		_, err = w.CapturePage()
+		fmt.Printf("capture %s: %v\n", when, err)
 	}
 	fb.IgnoresQuit = true
 	stopGrace = 0

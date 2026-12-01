@@ -5,6 +5,8 @@ import (
 	"log"
 	"os"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/i18n"
@@ -363,8 +365,8 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 			h.releaseParked()
 			h.requestFrame()
 		}
-		if touchSystem != nil {
-			touchSystem(h.rt, ev)
+		if touch := touchFuncs.Load(); touch != nil {
+			touch.system(h.rt, ev)
 		}
 		return false
 	}
@@ -621,6 +623,9 @@ func (h *windowHost) idle() {
 	}
 	h.soft.Release()
 	h.rt.text.ReleaseShaping()
+	if r, ok := h.gpu.(interface{ TrimIdleImages() }); ok {
+		r.TrimIdleImages()
+	}
 	if s, ok := h.conn.Surface.(platform.IdleSurface); ok {
 		s.Idle()
 	}
@@ -800,14 +805,13 @@ func (h *windowHost) retryLater() {
 }
 
 // capture renders the last frame in memory: built now where none was yet,
-// or where one waits for the window to show (holdFrame, waitsOutOfSight),
-// so that a window out of sight shows what it shows now; or where the
+// or when a frame is pending, so capture includes the latest state; or where the
 // glyph atlases, which every window shares, moved or forgot the glyphs it
 // draws since it was painted, as another window making room in them does
 // (System.MakeRoom), as repaintParts tells: its text would show what took
 // their places (#1920). Within a frame, runFrame builds none.
 func (h *windowHost) capture() (int, int, []byte) {
-	if h.last == nil || h.rt.held || h.waitsOutOfSight() || atlasGenerations(h.last) != h.rt.atlases {
+	if h.last == nil || h.rt.held || h.frameAsked && !h.unshown || atlasGenerations(h.last) != h.rt.atlases {
 		h.rt.runFrame()
 	}
 	s := h.last
@@ -1025,15 +1029,28 @@ func (h *windowHost) titleBarDoubleClicked() {
 }
 
 func (h *windowHost) setMaximizeButton(r Rect) {
-	if placeMaximizeButton != nil {
-		placeMaximizeButton(h, r)
+	if place := placeMaximizeButton.Load(); place != nil {
+		(*place)(h, r)
 	}
 }
 
-// placeMaximizeButton is sendMaximizeButton once a view marked a maximize
-// button (MaximizeButton): apps that mark none don't link the backends'
-// side of it.
-var placeMaximizeButton func(h *windowHost, r Rect)
+// maximizeButtonPlacer is sendMaximizeButton once a view marked a
+// maximize button (MaximizeButton): apps that mark none don't link the
+// backends' side of it.
+type maximizeButtonPlacer func(h *windowHost, r Rect)
+
+var (
+	placeMaximizeButton atomic.Pointer[maximizeButtonPlacer]
+	linkMaximizeOnce    sync.Once
+)
+
+// linkMaximizeButton links the backends' side of the maximize button.
+func linkMaximizeButton() {
+	linkMaximizeOnce.Do(func() {
+		place := maximizeButtonPlacer(sendMaximizeButton)
+		placeMaximizeButton.Store(&place)
+	})
+}
 
 func sendMaximizeButton(h *windowHost, r Rect) {
 	if s, ok := h.conn.Surface.(platform.MaximizeButtonSurface); ok {

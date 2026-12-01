@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,9 +56,13 @@ type method struct {
 	// is (streams).
 	chans   []bool
 	streams bool
-	result  reflect.Type
-	hasErr  bool
-	pc      uintptr
+	// sources marks the parameters that are sources (*Source[T]), which
+	// the page fills, and hasSources tells that any is.
+	sources    []bool
+	hasSources bool
+	result     reflect.Type
+	hasErr     bool
+	pc         uintptr
 }
 
 type eventInfo struct {
@@ -223,15 +228,21 @@ func newMethod(service, name string, fn reflect.Value) (*method, error) {
 	for i := start; i < ft.NumIn(); i++ {
 		p := ft.In(i)
 		isChan := p.Implements(channelParamType)
+		isSource := p.Implements(sourceParamType)
 		t := p
 		if isChan {
 			t = reflect.Zero(p).Interface().(channelParam).valueType()
+		}
+		if isSource {
+			t = reflect.Zero(p).Interface().(sourceParam).valueType()
 		}
 		if err := validateType(t); err != nil {
 			return nil, fmt.Errorf("mygo: %s: parameter %d: %w", where, i-start+1, err)
 		}
 		mi.params = append(mi.params, p)
 		mi.chans = append(mi.chans, isChan)
+		mi.sources = append(mi.sources, isSource)
+		mi.hasSources = mi.hasSources || isSource
 		mi.streams = mi.streams || isChan
 	}
 	switch ft.NumOut() {
@@ -264,6 +275,9 @@ func validateType(t reflect.Type) error {
 	if hasChannel(t, map[reflect.Type]bool{}) {
 		return fmt.Errorf("type %s holds a Channel, which can only be a parameter", t)
 	}
+	if hasSource(t, map[reflect.Type]bool{}) {
+		return fmt.Errorf("type %s holds a Source, which can only be a parameter", t)
+	}
 	return tsgen.Validate(t)
 }
 
@@ -288,19 +302,30 @@ func lookupMethod(name string) *method {
 }
 
 // call calls the method for the page of w whose context is page and whose
-// token is token.
-func (m *method) call(w *Window, page context.Context, token string, args []rawValue) (result any, err error) {
-	ctx, cancel := page, context.CancelFunc(nil)
+// token is token. parent is the context for this call.
+func (m *method) call(w *Window, page, parent context.Context, token string, args []rawValue) (result any, err error) {
+	ctx, cancel := parent, context.CancelFunc(nil)
 	var chans []*channel
 	if m.streams {
 		// The page closing a channel cancels the call. The channels close
 		// when it returns, before its result is sent.
-		ctx, cancel = context.WithCancel(page)
+		ctx, cancel = context.WithCancel(parent)
 		defer func() {
 			for _, c := range chans {
 				c.close(closedByGo)
 			}
 			cancel()
+		}()
+	}
+	var srcs []*source
+	if m.hasSources {
+		// The sources close when the method returns, before its result is
+		// sent; the page's send rejects from then on. The hooks have been
+		// set since Bind named the type.
+		defer func() {
+			if hooks := sourceHooksPtr.Load(); hooks != nil {
+				hooks.close(srcs)
+			}
 		}()
 	}
 	defer func() {
@@ -331,6 +356,26 @@ func (m *method) call(w *Window, page context.Context, token string, args []rawV
 			in = append(in, v)
 			continue
 		}
+		if m.sources[i] {
+			// The page passes the id of its source.
+			var id int64
+			if i < len(args) {
+				_ = json.Unmarshal(args[i], &id)
+			}
+			if id <= 0 {
+				return nil, fmt.Errorf("invalid argument %d: not a Source", i+1)
+			}
+			hooks := sourceHooksPtr.Load()
+			if hooks == nil {
+				return nil, fmt.Errorf("invalid argument %d: not a Source", i+1)
+			}
+			s := hooks.newSource(w, page, ctx, id, token)
+			srcs = append(srcs, s)
+			v := reflect.New(t.Elem())
+			v.Interface().(sourceParam).init(s)
+			in = append(in, v)
+			continue
+		}
 		if m.variadic && i == last {
 			for j := i; j < len(args); j++ {
 				v, err := decodeArg(args[j], t.Elem(), j)
@@ -351,6 +396,19 @@ func (m *method) call(w *Window, page context.Context, token string, args []rawV
 		}
 		in = append(in, v)
 	}
+	// Middleware wraps only the invocation: the arguments decode once,
+	// here, whatever their kind, and channels and sources close in the
+	// defers above.
+	// It gets a copy of in, which keeps in from escaping to the heap on
+	// the path of apps without middleware.
+	if r := runners.Load(); r != nil {
+		return r.run(ctx, m, slices.Clone(in))
+	}
+	return m.invoke(in)
+}
+
+// invoke calls the method with its decoded arguments.
+func (m *method) invoke(in []reflect.Value) (any, error) {
 	out := m.fn.Call(in)
 	if m.hasErr {
 		if e := out[len(out)-1]; !e.IsNil() {
@@ -405,6 +463,7 @@ func handleCall(w *Window, ctx context.Context, raw string, trusted bool) {
 	}
 	var result any
 	var err error
+	page := ctx // Keep the page identity separate from the call's context.
 	if m.C {
 		// The page may cancel the call with a signal: the method gets a
 		// context of its own, which the page cancels. The call is
@@ -431,7 +490,7 @@ func handleCall(w *Window, ctx context.Context, raw string, trusted bool) {
 	} else if mi := lookupMethod(m.M); mi == nil {
 		err = notBound(m.M)
 	} else {
-		result, err = mi.call(w, ctx, m.K, m.A)
+		result, err = mi.call(w, page, ctx, m.K, m.A)
 	}
 	w.enqueue(encodeReply(m.ID, m.K, result, err), false)
 }

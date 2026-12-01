@@ -157,6 +157,9 @@ func TestMain(m *testing.M) {
 		w.Header().Set("Content-Disposition", `attachment; filename="report.bin"`)
 		io.WriteString(w, "binary report")
 	})
+	mux.HandleFunc("/big.bin", func(w http.ResponseWriter, r *http.Request) {
+		serveBigDownload(w)
+	})
 	mux.HandleFunc("/capture", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		io.WriteString(w, capturePage)
@@ -2962,6 +2965,10 @@ func TestMenuActivation(t *testing.T) {
 	}
 	if !wait.Poll(menu.ItemByID("check").IsChecked) {
 		t.Error("checkbox not toggled by activation")
+	}
+	// Command-Y is not Shift-Command-Y's (#2257).
+	if handled, ok := pressShortcut("y", false); ok && handled {
+		t.Error("the shortcut without Shift chose the item of Shift-Command-Y")
 	}
 	if handled, ok := pressShortcut("y", true); ok {
 		if !handled {

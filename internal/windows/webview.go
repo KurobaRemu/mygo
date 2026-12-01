@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -241,6 +240,15 @@ func (w *window) setUp(controller uintptr) {
 		comCall(s6, set6PutIsSwipeNavigationEnabled, boolArg(o.SwipeNavigation))
 		release(s6)
 	}
+	// WebView2 saves what is typed into fields and suggests it later.
+	// WKWebView and WebKitGTK keep no form history, so this is off. The
+	// value lives on the profile, and every web view of a session shares
+	// it. A runtime without Settings4 keeps its own behavior. Password
+	// autosave stays at WebView2's default, which is off.
+	if s4 := queryInterface(s, &iidICoreWebView2Settings4); s4 != 0 {
+		comCall(s4, set4PutIsGeneralAutofillEnabled, 0)
+		release(s4)
+	}
 	if o.UserAgent != "" || o.UserAgentSuffix != "" {
 		w.setUpUserAgent()
 	}
@@ -340,6 +348,7 @@ func (w *window) setUp(controller uintptr) {
 		w.resizeWebView()
 	}
 	w.layoutControls() // above the webview's window
+	w.syncWebViewEnabled()
 	if o.Zoom > 0 && o.Zoom != 1 {
 		w.SetZoom(o.Zoom)
 	}
@@ -518,19 +527,20 @@ func (w *window) navigationCompleted(_, args uintptr) {
 }
 
 // downloadStarting asks where to save a download, instead of WebView2's own
-// download UI, and reports when it ended. What custom schemes serve comes
-// from the app itself, so it is downloaded from there.
+// download UI, keeps its operation for ControlDownload, and reports when
+// it ended. What custom schemes serve comes from the app itself, so
+// it is downloaded from there.
 func (w *window) downloadStarting(_, args uintptr) {
 	var op uintptr
 	if failed(comCall(args, dlStartGetOperation, uintptr(unsafe.Pointer(&op)))) || op == 0 {
 		return
 	}
-	defer release(op)
 	var p uintptr
 	comCall(op, dlOpGetURI, uintptr(unsafe.Pointer(&p)))
 	uri := takeWstr(p)
 	if app := w.appURL(uri); app != uri {
 		comCall(args, dlStartPutCancel, 1)
+		release(op)
 		w.h.SchemeDownload(app)
 		return
 	}
@@ -539,22 +549,41 @@ func (w *window) downloadStarting(_, args uintptr) {
 	comCall(args, dlStartPutHandled, 1) // no download UI of WebView2
 	if path == "" {
 		comCall(args, dlStartPutCancel, 1)
+		release(op)
 		return
 	}
 	os.Remove(path) // a file there is replaced
 	comCall(args, dlStartPutResultFilePath, uintptr(unsafe.Pointer(u16(path))))
+	// Once the app controls downloads, the window keeps their operations,
+	// which owns op's reference.
+	kept := keptDownloads.keep != nil
+	if kept {
+		keptDownloads.keep(w, uri, path, op)
+	}
 	var tok int64
 	withHandler(func(sender, _ uintptr) {
 		var state, reason int32
+		var err error
 		comCall(sender, dlOpGetState, uintptr(unsafe.Pointer(&state)))
 		switch state {
 		case 1: // interrupted
 			comCall(sender, dlOpGetInterruptReason, uintptr(unsafe.Pointer(&reason)))
-			w.h.DownloadFinished(uri, path, fmt.Errorf("mygo: download interrupted (reason %d)", reason))
+			if reason == dlInterruptUserPaused {
+				return // Pause puts it here; Resume continues it
+			}
+			err = fmt.Errorf("mygo: download interrupted (reason %d)", reason)
 		case 2: // completed
-			w.h.DownloadFinished(uri, path, nil)
+		default:
+			return
 		}
+		if kept {
+			keptDownloads.forget(w, op)
+		}
+		w.h.DownloadFinished(uri, path, err)
 	}, func(h uintptr) uintptr { return comCall(op, dlOpAddStateChanged, h, uintptr(unsafe.Pointer(&tok))) })
+	if !kept {
+		release(op)
+	}
 }
 
 // permissionRequested decides camera, microphone, location and notification
@@ -1366,7 +1395,7 @@ func (w *window) resourceRequested(_, args uintptr) {
 	sreq := &platform.SchemeRequest{Method: takeWstr(p), URL: target, Header: requestHeaders(req)}
 	var content uintptr
 	if comCall(req, reqGetContent, uintptr(unsafe.Pointer(&content))) == sOK && content != 0 {
-		sreq.Body = io.NopCloser(bytes.NewReader(readStream(content)))
+		sreq.Body = platform.BytesBody(readStream(content))
 		release(content)
 	}
 	if resource == media {

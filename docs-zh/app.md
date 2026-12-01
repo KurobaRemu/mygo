@@ -144,6 +144,8 @@ mygo.App.OnOpenFile(func(path string) {
 
 它也会收到拖放到应用 Dock 图标上的文件（macOS），以及命令行传入的文件。与深度链接一样，单一实例锁让第一个实例在 Windows 和 Linux 上收到后续实例的文件。
 
+通过命令行启动时（包括 `go run`），可在 `Run` 之前调用 `mygo.App.SetFileExtensions("md", ".markdown")`，补充 `fileAssociations` 中的文件类型。匹配只看文件名最后一个扩展名，忽略大小写。再次调用会替换运行时列表，不带参数调用会清空该列表。已运行的实例使用当前列表处理转发来的启动参数。要让文件管理器提供此应用作为打开方式，请在 `mygo.config.ts` 中声明系统文件关联。
+
 每个窗口各显示一个文件的应用，可以通过[文稿](documents.md)功能实现上述行为，以及文稿类应用的其他功能。
 
 ## 最近使用的文稿
@@ -176,6 +178,8 @@ mygo.NewWindow(mygo.WindowOptions{URL: "/", Hidden: mygo.App.WasOpenedAtLogin()}
 ```
 
 在 Windows 上，Run 条目以用户的普通（未提权）令牌启动应用，即使用户是管理员：应用无法创建网络适配器、更改系统代理或写入受保护的文件夹。需要管理员权限的应用改为在任务计划程序中注册登录任务，运行级别为 `HighestAvailable`（`schtasks /Create /SC ONLOGON /RL HIGHEST`，或任务计划程序 API），这会在不询问的情况下以提权方式启动它，并且不调用 `SetOpenAtLogin`。创建任务本身需要管理员权限，所以应用在用户打开该设置时请求一次。`WasOpenedAtLogin` 不能区分这种启动：为此给任务的命令加一个应用自己的参数。
+
+`mygo build` 在 Windows 上生成的卸载程序会为执行卸载的用户删除 Run 条目及任务管理器为它保存的状态，这样 Windows 就不会列出一个已不存在的启动应用。应用自己注册的任务需由应用自己删除，例如在[安装程序钩子](distribution.md#安装程序钩子)的 `customUnInstall` 宏中。
 
 ## 目录
 
@@ -212,7 +216,7 @@ db := filepath.Join(dir, "notes.db")
 
 ## Dock 与任务栏
 
-- `App.SetBadgeCount(n)` 在应用图标上显示计数：Dock（macOS）或启动器条目（支持它的 Linux Dock）；零会清除它。
+- `App.SetBadgeCount(n)` 在应用图标上显示计数：Dock（macOS）、应用窗口的任务栏按钮（Windows，超过 99 显示为 99+），或启动器条目（支持它的 Linux Dock）；零会清除它。
 - `App.Dock` 控制 macOS 上的 Dock 图标：`SetBadge` 显示任意文本，`Bounce` 请求注意，`SetIcon` 替换图标，`SetMenu` 向它的菜单添加项（见 [Dock 菜单](menus.md#dock-菜单)），`Hide` 和 `Show` 移除并恢复它。
 - `App.SetActivationPolicy(mygo.ActivationPolicyAccessory)` 移除驻留菜单栏的应用的 Dock 图标，见[托盘图标](menus.md#托盘图标)；它的窗口仍可显示。`App.ActivationPolicy` 返回该策略。
 - `App.Focus` 把应用带到前面，`App.IsActive` 报告它是否在前面：活动应用，或在 Windows 和 Linux 上拥有焦点窗口的应用。在 macOS 上，`App.Hide` 和 `App.Show` 隐藏并显示它的所有窗口，`App.ShowAboutPanel` 显示标准的关于面板。

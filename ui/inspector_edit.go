@@ -577,10 +577,10 @@ func setStyle(e *node, name, value string) bool {
 	case "white-space":
 		switch lower {
 		case "nowrap":
-			e.noWrap = true
+			e.setNoWrap(true)
 			return true
 		case "normal":
-			e.noWrap = false
+			e.setNoWrap(false)
 			if e.single {
 				e.single, e.maxLines = false, 0
 			}
@@ -706,9 +706,9 @@ func unsetStyle(e *node, name string) {
 	case "line-clamp":
 		e.maxLines = 0
 	case "z-index":
-		e.zIndex = 0
+		e.zIndex, e.zIndexSet = 0, false
 	case "white-space":
-		e.noWrap = false
+		e.setNoWrap(false)
 		if e.single {
 			e.single, e.maxLines = false, 0
 		}

@@ -24,14 +24,17 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/command"
 	"github.com/egoist/mygo/ui/richtext"
 )
 
 type gallery struct {
 	// compact is set while the window is a phone's width (compactView).
-	compact bool
-	win     *mygo.Window
-	md      markdownDemo
+	compact  bool
+	palette  command.State
+	commands []command.Item
+	win      *mygo.Window
+	md       markdownDemo
 	// router shows the pages: "/overview", "/list", and a row of the list,
 	// "/list/42".
 	router *ui.Router
@@ -359,6 +362,7 @@ func (g *gallery) view(c *ui.Context) {
 	} else {
 		g.wideView(c)
 	}
+	g.commandPalette(c)
 	// Ctrl+1…9 (Cmd on macOS) switch to the first nine pages.
 	for i, p := range pages[:min(len(pages), 9)] {
 		if c.Shortcut(ui.Cmd, ui.Key1+ui.Key(i)) {
@@ -399,6 +403,7 @@ func (g *gallery) wideView(c *ui.Context) {
 				ui.Scroll(c).Grow(1).Padding(12, 32, 28).Gap(18).Children(func() { g.page(c, r) })
 			})
 		})
+		g.modal(c)
 	})
 }
 
@@ -424,6 +429,7 @@ func (g *gallery) compactView(c *ui.Context) {
 			}
 			ui.Scroll(c).Grow(1).Padding(8, 16, 24).Gap(18).Children(func() { g.page(c, r) })
 		})
+		g.modal(c)
 	})
 }
 
@@ -549,6 +555,9 @@ func (g *gallery) toolbar(c *ui.Context) {
 			g.router.Push(pagePath(page))
 		}
 		ui.Spacer(c)
+		if ui.Button(c, "Go to page…").Clicked() {
+			g.palette.Open = true
+		}
 		ui.Toggle(c, &g.drawnMenus, "Drawn menus").Tooltip("Draw every menu in the window, with the theme's look, rather than the system's")
 		ui.Toggle(c, &g.rtl, "Right to left").Tooltip("Lay the gallery out right to left")
 	}).Label("Navigation").Padding(8, 24, 0)
@@ -2010,7 +2019,7 @@ func (g *gallery) overlays(c *ui.Context) {
 					g.cardDid = "Deleted"
 				}
 			}
-			card := ui.Row(c).Gap(4).AlignItems(ui.Center).Padding(2, 2, 2, 12).Radius(t.Radius).Border(1, t.Border).Focusable().Label("Card")
+			card := ui.Row(c).Gap(4).AlignItems(ui.Center).Padding(2).PaddingStart(12).Radius(t.Radius).Border(1, t.Border).Focusable().Label("Card")
 			card.PopoverMenu(cardMenu)
 			card.Children(func() {
 				label := "Right-click me"
@@ -2038,13 +2047,20 @@ func (g *gallery) overlays(c *ui.Context) {
 		})
 	})
 	ui.Textf(c, "%d notes. Undo in the toast brings a deleted one back.", g.notes).FontSize(12).TextColor(t.TextMuted)
-	if ui.AlertDialog(c, &g.alert, "Delete “Notes”?", "This deletes the note on all your devices. You can't undo this.", "Cancel", "Delete") == 1 {
+	if ui.AlertDialogButtons(c, &g.alert, "Delete “Notes”?", "This deletes the note on all your devices. You can't undo this.",
+		ui.AlertButton{Label: "Cancel"}, ui.AlertButton{Label: "Delete", Destructive: true}) == 1 {
 		g.notes--
 		c.Toast("Note deleted")
 	}
+}
+
+// modal is the dialog that Open dialog on the Overlays page and Enter in
+// the Text page's email field open, built with the window's content, on
+// any page, so that it shows on the page that opened it.
+func (g *gallery) modal(c *ui.Context) {
 	ui.Modal(c, &g.dialog, func() {
 		ui.Text(c, "A modal dialog").FontSize(18).Bold()
-		ui.Text(c, "Click outside or press Escape to close it.").TextColor(t.TextMuted)
+		ui.Text(c, "Click outside or press Escape to close it.").TextColor(c.Theme().TextMuted)
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if ui.PrimaryButton(c, "Done").Clicked() {
 				g.dialog = false

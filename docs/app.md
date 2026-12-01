@@ -209,6 +209,14 @@ It also gets files dropped on the app's Dock icon (macOS) and files passed
 on the command line. As with deep links, the single instance lock makes the
 first instance get the files of later ones on Windows and Linux.
 
+For command-line launches, including `go run`, call
+`mygo.App.SetFileExtensions("md", ".markdown")` before `Run` to add file
+types to the ones from `fileAssociations`. The match uses the last
+extension and ignores case. Calling it again replaces the runtime list,
+and calling it with none clears that list. The running instance uses its
+current list for forwarded launches. Declare system file associations in
+`mygo.config.ts` for the file manager to offer the app.
+
 Apps whose windows each show a file get this and the rest of what
 document-based apps do from [documents](documents.md).
 
@@ -271,6 +279,12 @@ itself, so the app asks for them once, as the user turns the setting on.
 `WasOpenedAtLogin` does not tell such a launch apart: give the task's
 command an argument of the app's own for that.
 
+The uninstaller that `mygo build` makes on Windows deletes the Run entry,
+and Task Manager's state of it, for the user who uninstalls, so that
+Windows lists no startup app that is gone. A task the app registered
+itself is the app's to remove, e.g. in the `customUnInstall` macro of
+[installer hooks](distribution.md#installer-hooks).
+
 ## Directories
 
 `App.Path` returns well-known directories:
@@ -332,8 +346,9 @@ whatever the app is written in.
 
 ## The Dock and the taskbar
 
-- `App.SetBadgeCount(n)` shows a count on the app's icon: the Dock (macOS)
-  or the launcher entry (Linux docks that support it); zero clears it.
+- `App.SetBadgeCount(n)` shows a count on the app's icon: the Dock (macOS),
+  the taskbar buttons of its windows (Windows, past 99 as 99+), or the
+  launcher entry (Linux docks that support it); zero clears it.
 - `App.Dock` controls the Dock icon on macOS: `SetBadge` shows any text,
   `Bounce` asks for attention, `SetIcon` replaces the icon, `SetMenu` adds
   items to its menu (see [the Dock menu](menus.md#the-dock-menu)), and
