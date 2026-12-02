@@ -57,7 +57,7 @@ on the screen. Sizes and positions are in device-independent pixels.
 | `HideWindowButtons` | hides the window buttons of a hidden title bar, which keeps its resizing top edge, shadow and corners: the page draws its own and calls `Minimize`, `Maximize`, `Unmaximize` and `Close` |
 | `Transparent`, `Vibrancy` | a transparent window, and the material behind a transparent page or [native UI](ui/windows.md) (macOS, Windows 11 22H2): `VibrancyGlass` and `VibrancyGlassClear` are macOS 26's Liquid Glass. On Windows, a transparent window of native UI shows what is behind it where it draws nothing, and a window with a material has no menu bar: Alt and F10 open its menus in a popup |
 | `VibrancyTint` | tints Liquid Glass, in CSS syntax such as `"rgba(0, 122, 255, 0.3)"` or `"light-dark(...)"`; other materials and platforms ignore it (macOS 26). `SetVibrancyTint` changes it later |
-| `CornerRadius` | rounds a frameless window's corners: its content and material are cut to them on macOS, and Windows 11 gives it its own rounded corners. On Windows 10 and Linux, whose windows keep square corners, a `Transparent` one's native UI cuts its frames to the radius, as does a `Transparent` window's with a hidden title bar on Linux |
+| `CornerRadius` | rounds a frameless window's corners: its content and material are cut to them on macOS, and Windows 11 gives it its own rounded corners. On Windows 10 and Linux, whose windows keep square corners, a `Transparent` one's native UI cuts its frames to the radius, as does a `Transparent` window's with a hidden title bar on Linux. On macOS a titled window's corners are drawn at the radius in place of the system's, through private AppKit methods: apps for the [Mac App Store](distribution.md#the-mac-app-store) should not give titled windows one |
 | `BackgroundColor` | fills the window until the page paints, in CSS syntax such as `"#1e1e1e"`, or `"light-dark(#f5f5f7, #1e1e1e)"` to follow the appearance |
 | `Opacity` | between 0 and 1 |
 | `IgnoreMouseEvents` | creates the window letting the mouse through to what is behind it, as `SetIgnoreMouseEvents(true)` does later (see [click-through windows](#click-through-windows)) |
@@ -391,7 +391,7 @@ flyout too: see [a dialog over a flyout](#a-dialog-over-a-flyout).
 
 ## Flyouts
 
-A flyout is a window without a frame, a background or a taskbar button,
+A flyout is a window without a frame or a taskbar button,
 owned by its parent and placed next to a rectangle of it, its anchor: the
 list of a combo box, a hover card, a popover with a form. Unlike an
 [overlay](ui/overlays.md) of native UI or a popover of the page, it may
@@ -410,6 +410,10 @@ fl := mygo.NewFlyout(mygo.FlyoutOptions{
 	Content:   ui.View(app.suggestions),
 })
 ```
+
+`BackgroundColor` fills the flyout behind its page or native UI, in the
+syntax of `WindowOptions.BackgroundColor`, and makes it opaque instead of
+transparent.
 
 The anchor is in DIPs relative to the parent's content area, which is
 what `ui.Element.Bounds` gives for the element that opens the flyout; a
@@ -459,7 +463,9 @@ on the side `Placement` names, or the opposite one; the rest of the
 placement, and `Gap`, do not apply. As AppKit's popovers do, it has the
 keyboard while it shows, and with `Focusable` it closes as the user clicks
 elsewhere. Its content draws no background over the material: in native
-UI, `c.Vibrancy()` reports it, so a view draws its own panel elsewhere:
+UI, `c.Vibrancy()` reports it, so a view draws its own panel elsewhere.
+`BackgroundColor` replaces the material with that color, arrow included
+(macOS 14), and `c.Vibrancy()` then reports none:
 
 ```go
 func (app *App) about(c *ui.Context) {

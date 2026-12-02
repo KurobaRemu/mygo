@@ -47,7 +47,8 @@ const (
 // reordering stay whole so cross-window reordering remains exact.
 func (v *view) chunked(p int) bool {
 	para := v.para(p)
-	if para.n <= 2*chunkRunes || v.width <= 0 || v.opts.Spans != nil {
+	// A table's row lays its cells out side by side, as a whole.
+	if para.n <= 2*chunkRunes || v.width <= 0 || v.opts.Spans != nil || para.style.Row != NoRow {
 		return false
 	}
 	if compose, cl := v.composeAt(p); compose != "" && cl >= 0 && textHasDirectional(compose) {
@@ -626,7 +627,7 @@ func (v *view) chunkIndexAtY(pv *paraView, y float32) int {
 
 // at returns the layout holding display rune l of paragraph p, l in that
 // layout, and its y in the paragraph's text.
-func (v *view) at(p, l int, affinity ui.TextAffinity) (*ui.TextLayout, []int, int, float32) {
+func (v *view) at(p, l int, affinity ui.TextAffinity) (paraText, []int, int, float32) {
 	pv := v.paraLayout(p)
 	if len(pv.chunks) == 0 {
 		local := min(max(l, 0), len(pv.units)-1)
@@ -635,12 +636,12 @@ func (v *view) at(p, l int, affinity ui.TextAffinity) (*ui.TextLayout, []int, in
 	k := v.chunkOf(p, l, affinity)
 	c := v.ready(p, k)
 	cl := min(max(l-c.start, 0), len(c.units)-1)
-	return c.layout, c.units, cl, c.y
+	return plainText{c.layout}, c.units, cl, c.y
 }
 
 // graphemeAt returns the paragraph layout holding display rune l, l in it,
 // and the display rune of the paragraph the layout starts at.
-func (v *view) graphemeAt(p, l int, affinity ui.TextAffinity) (*ui.TextLayout, []int, int, int) {
+func (v *view) graphemeAt(p, l int, affinity ui.TextAffinity) (paraText, []int, int, int) {
 	pv := v.paraLayout(p)
 	if len(pv.chunks) == 0 {
 		local := min(max(l, 0), len(pv.units)-1)
@@ -649,7 +650,7 @@ func (v *view) graphemeAt(p, l int, affinity ui.TextAffinity) (*ui.TextLayout, [
 	k := v.chunkOf(p, l, affinity)
 	c := v.ready(p, k)
 	cl := min(max(l-c.start, 0), len(c.units)-1)
-	return c.layout, c.units, cl, c.start
+	return plainText{c.layout}, c.units, cl, c.start
 }
 
 // selectionRects returns the selection rectangles of display runes [a, z)
@@ -733,7 +734,7 @@ type inlineObject struct {
 func (v *view) objects(p int) []inlineObject {
 	pv := v.paraLayout(p)
 	var out []inlineObject
-	add := func(l *ui.TextLayout, units []int, start int, y float32) {
+	add := func(l paraText, units []int, start int, y float32) {
 		for _, o := range l.Objects() {
 			out = append(out, inlineObject{start + runeOfUnit(units, o.Index), ui.Rect{X: o.Rect.X, Y: y + o.Rect.Y, W: o.Rect.W, H: o.Rect.H}})
 		}
@@ -835,8 +836,14 @@ func (v *view) lineEdges(i int) (int, int) {
 	layout, units, cl, start := v.graphemeAt(p, min(v.local(p, i), max(v.displayLen(p), 0)), v.affinity)
 	r := layout.CaretAt(ui.TextCaretPosition{Index: units[cl], Affinity: v.affinity})
 	mid := r.Y + r.H/2
-	a := layout.PositionAt(ui.Point{X: -1e6, Y: mid})
-	z := layout.PositionAt(ui.Point{X: 1e6, Y: mid})
+	lo, hi := float32(-1e6), float32(1e6)
+	if t, ok := layout.(*rowText); ok {
+		// The line's edges in its cell, not the row's.
+		k := t.cellAtUnit(units[cl])
+		lo, hi = t.edges[min(k, len(t.edges)-1)]+1, t.edges[min(k+1, len(t.edges)-1)]-1
+	}
+	a := layout.PositionAt(ui.Point{X: lo, Y: mid})
+	z := layout.PositionAt(ui.Point{X: hi, Y: mid})
 	s, e := start+runeOfUnit(units, a.Index), start+runeOfUnit(units, z.Index)
 	return v.global(p, min(s, e)), v.global(p, max(s, e))
 }

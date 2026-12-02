@@ -444,6 +444,30 @@ func TestChunkedUnsupportedParagraphsFallBackToWholeLayout(t *testing.T) {
 			t.Fatal("paragraph with Spans callback was chunked")
 		}
 	})
+	t.Run("table_row", func(t *testing.T) {
+		text := TextOf(
+			Paragraph{Style: ParagraphStyle{Row: HeaderRow, Columns: "--"}, Runs: []Run{{Text: "a\tb"}}},
+			Paragraph{Style: ParagraphStyle{Row: BodyRow, Columns: "--"}, Runs: []Run{{Text: englishProse(8000) + "\tx"}}},
+		)
+		tt, v := chunkTester(t, text)
+		if v.chunked(1) {
+			t.Fatal("a long table row was chunked")
+		}
+		if _, ok := v.paraLayout(1).layout.(*rowText); !ok || len(v.paras[1].chunks) != 0 {
+			t.Fatalf("a long table row is not laid out as a row: %T, %d chunks", v.paras[1].layout, len(v.paras[1].chunks))
+		}
+		at := v.shown.paraStart(1) + 10
+		v.doc.SetSelection(at, at)
+		tt.Frame()
+		tt.Type("z")
+		tt.Frame()
+		if _, ok := v.paraLayout(1).layout.(*rowText); !ok || len(v.paras[1].chunks) != 0 {
+			t.Fatal("typing in a long table row chunked it")
+		}
+		if s, e := v.lineEdges(at); s < v.shown.paraStart(1) || e > v.shown.paraStart(1)+v.para(1).n || s > e {
+			t.Fatalf("line edges %d..%d out of the row", s, e)
+		}
+	})
 	t.Run("dynamic_rtl_insert", func(t *testing.T) {
 		tt, v := chunkedTester(t, NewText(englishProse(8000)))
 		v.doc.SetSelection(100, 100)

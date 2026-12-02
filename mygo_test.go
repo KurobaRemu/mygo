@@ -93,7 +93,7 @@ func TestMain(m *testing.M) {
 	// Keep running when tests close their windows.
 	App.OnWindowAllClosed(func() {})
 	if ext := os.Getenv("MYGO_TEST_FILE_EXTENSION"); ext != "" {
-		App.SetFileExtensions(ext)
+		App.SetOpenFileExtensions(ext)
 		App.OnOpenFile(func(path string) { fmt.Println(path) })
 		whenLaunched(func() { os.Exit(0) })
 	} else {
@@ -1393,8 +1393,9 @@ func TestEvalLateReply(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	delivered := make(chan struct{})
 	var once sync.Once
-	evalCanceled = func() { once.Do(func() { close(delivered) }) }
-	t.Cleanup(func() { evalCanceled = nil })
+	canceled := func() { once.Do(func() { close(delivered) }) }
+	evalCanceled.Store(&canceled)
+	t.Cleanup(func() { evalCanceled.Store(nil) })
 	fw.AsyncCallback = func(body string, reply func(string, error)) {
 		postMain(func() {
 			cancel()

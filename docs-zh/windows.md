@@ -50,7 +50,7 @@ mygo.NewWindow(mygo.WindowOptions{Title: "Inspector", Content: ui.View(app.view)
 | `HideWindowButtons` | 让隐藏式标题栏的窗口按钮不显示，并保留其可调整大小的上边缘、阴影和圆角：页面绘制自己的按钮，并调用 `Minimize`、`Maximize`、`Unmaximize` 和 `Close` |
 | `Transparent`, `Vibrancy` | 透明窗口，以及透明页面或[原生 UI](ui/windows.md) 背后的材质（macOS、Windows 11 22H2）：`VibrancyGlass` 和 `VibrancyGlassClear` 是 macOS 26 的 Liquid Glass。在 Windows 上，原生 UI 的透明窗口在未绘制任何内容的地方会透出背后的内容，而带材质的窗口没有菜单栏：Alt 和 F10 会以弹出菜单打开它的菜单 |
 | `VibrancyTint` | 为 Liquid Glass 着色，使用 CSS 语法，如 `"rgba(0, 122, 255, 0.3)"` 或 `"light-dark(...)"`；其他材质和平台会忽略它（macOS 26）。`SetVibrancyTint` 之后可以更改它 |
-| `CornerRadius` | 给无边框窗口加圆角：在 macOS 上，其内容和材质会被裁切到这些圆角；Windows 11 则会给它加上自己的圆角。Windows 10 和 Linux 的窗口保持直角，`Transparent` 的无边框窗口由原生 UI 自己把每帧裁切到这个半径；在 Linux 上，隐藏标题栏的 `Transparent` 窗口也是如此 |
+| `CornerRadius` | 给无边框窗口加圆角：在 macOS 上，其内容和材质会被裁切到这些圆角；Windows 11 则会给它加上自己的圆角。Windows 10 和 Linux 的窗口保持直角，`Transparent` 的无边框窗口由原生 UI 自己把每帧裁切到这个半径；在 Linux 上，隐藏标题栏的 `Transparent` 窗口也是如此。在 macOS 上，带标题栏的窗口的圆角会按这个半径绘制，代替系统的圆角，这要通过 AppKit 的私有方法实现：面向 [Mac App Store](distribution.md#mac-app-store) 的应用不应给带标题栏的窗口设置它 |
 | `BackgroundColor` | 在页面绘制之前填充窗口，使用 CSS 语法，如 `"#1e1e1e"`，或 `"light-dark(#f5f5f7, #1e1e1e)"` 以跟随外观 |
 | `Opacity` | 0 到 1 之间 |
 | `IgnoreMouseEvents` | 创建窗口时就让鼠标穿透到它背后的内容，如同之后调用 `SetIgnoreMouseEvents(true)`（见[点击穿透窗口](#点击穿透窗口)） |
@@ -176,7 +176,7 @@ win.Focus()             // Blur, IsFocused
 
 其他属性：
 
-- `SetTitle`、`SetResizable`、`SetMovable`、`SetMinimizable`、`SetMaximizable`、`SetClosable`、`SetMinimumSize`、`SetMaximumSize`、`SetAlwaysOnTop`、`SetOpacity`、`SetHasShadow`、`SetBackgroundColor` 和 `SetVibrancy` 更改选项所设置的内容。在 Windows 上，`SetVibrancy` 更改用材质创建的窗口的材质，在其他窗口中则不显示任何材质。在 Linux 上，窗口保留创建时的阴影（`DisableShadow`）。
+- `SetTitle`、`SetResizable`、`SetMovable`、`SetMinimizable`、`SetMaximizable`、`SetClosable`、`SetMinimumSize`、`SetMaximumSize`、`SetAspectRatio`、`SetAlwaysOnTop`、`SetOpacity`、`SetHasShadow`、`SetBackgroundColor` 和 `SetVibrancy` 更改选项所设置的内容。在 Windows 上，`SetVibrancy` 更改用材质创建的窗口的材质，在其他窗口中则不显示任何材质。在 Linux 上，窗口保留创建时的阴影（`DisableShadow`）。
 - `SetIcon(png)` 给窗口自己的图标，显示在标题栏和任务栏按钮中（Linux、Windows）。
 - `SetSkipTaskbar` 让窗口不出现在任务栏中（Linux、Windows）。
 - `SetAutoHideMenuBar` 隐藏菜单栏，直到按 Alt 或 F10，或永久重新显示它（Linux、Windows）。
@@ -194,6 +194,7 @@ win.Focus()             // Blur, IsFocused
   ```
 
 - `FlashFrame(true)` 请求注意：任务栏按钮闪烁（Windows）、窗口被标记为紧急（Linux）或 Dock 图标弹跳（macOS）。
+- `SetAspectRatio(16.0 / 9.0)` 在用户调整窗口大小时让内容保持该宽高比，就像视频播放器保持画面的形状；`SetAspectRatio(0)` 再次解除限制。`SetBounds`、最大化和全屏不受此限制。在 Linux 上，X11 下窗口管理器会遵守这个比例；Wayland 合成器则可能不遵守。
 - `SetThumbBar` 在任务栏中窗口实时预览的下方放置缩略图工具栏（Windows）：一排最多 7 个小按钮，每个按钮有一个 PNG 图标、一段工具提示和一种状态：
 
   ```go
@@ -233,7 +234,7 @@ prefs := mygo.NewWindow(mygo.WindowOptions{
 
 ## 浮出窗口
 
-浮出窗口（flyout）是一种没有边框、背景或任务栏按钮的窗口，由父窗口拥有，紧挨父窗口的一个矩形放置，该矩形就是它的锚点：组合框的列表、悬停卡片、带表单的浮层。与原生 UI 的[浮层](ui/overlays.md)或页面的浮层不同，它可以延伸到父窗口的边缘之外，去哪里由显示器的工作区决定，而不是父窗口的内容。它的页面或[原生 UI](ui/README.md) 绘制其全部内容，包括背景：
+浮出窗口（flyout）是一种没有边框或任务栏按钮的窗口，由父窗口拥有，紧挨父窗口的一个矩形放置，该矩形就是它的锚点：组合框的列表、悬停卡片、带表单的浮层。与原生 UI 的[浮层](ui/overlays.md)或页面的浮层不同，它可以延伸到父窗口的边缘之外，去哪里由显示器的工作区决定，而不是父窗口的内容。它的页面或[原生 UI](ui/README.md) 绘制其全部内容，包括背景：
 
 ```go
 fl := mygo.NewFlyout(mygo.FlyoutOptions{
@@ -247,6 +248,8 @@ fl := mygo.NewFlyout(mygo.FlyoutOptions{
 })
 ```
 
+`BackgroundColor` 会以 `WindowOptions.BackgroundColor` 的语法填充浮出窗口，位于页面或原生 UI 之后，并让它变为不透明，而不是透明。
+
 锚点以相对于父窗口内容区域的 DIP 计，这正是 `ui.Element.Bounds` 为打开浮出窗口的元素给出的值；零尺寸的矩形会把它锚定到一个点。`Placement` 指定浮出窗口去往锚点的哪一侧，以及沿该侧如何对齐，如 `"bottom-start"`、`"right"` 或 `"top-end"`。工作区在那里没有空间时，浮出窗口翻到另一侧或另一端（如果那边有空间），然后滑回工作区，再缩小以适应它，如同 GTK 放置菜单、Wayland 合成器放置弹出窗口那样。它保持在父窗口之上，随父窗口移动并随它关闭。`SetAnchor` 让它紧挨另一个矩形放置，`SetSize` 在它所在的位置调整它的大小；`IsFlyout` 区分浮出窗口与其他窗口。
 
 设置 `Focusable` 后，浮出窗口一显示就获得键盘焦点，并像菜单一样，在用户点击外部、其他窗口获得焦点或应用失去活动状态时关闭。`OnClose` 监听器可以阻止关闭，但 Wayland 上的合成器会直接关闭它。在 Linux 和 Windows 上，外部点击只会关闭浮出窗口，与系统菜单一致；在 macOS 上，点击还会传递给指针下方的内容，但不会传递给锚点，与 AppKit 浮层一致。因此，点击用于打开浮出窗口的按钮只会关闭它，不会再次打开。菜单、选项列表和浮层通常应允许获得焦点，并自行处理方向键和 Enter 等按键。
@@ -257,7 +260,7 @@ fl := mygo.NewFlyout(mygo.FlyoutOptions{
 
 `Shadow` 在 macOS 上给它系统的窗口阴影：阴影跟随浮出窗口所绘制内容的形状，并用细线勾勒它（所以那里不要自己绘制边框）；在 Windows 上同样如此，Windows 11 会像给菜单加圆角那样给浮出窗口加圆角并勾勒它（所以那里既不要绘制边框，也不要绘制圆角）。
 
-在 macOS 上，`Popover` 会改用系统浮层外观：浮出窗口显示在 `NSPopover` 中，由系统绘制材质、圆角、指向锚点中央的箭头及动画。材质和箭头随应用主题变化，打开期间也会更新；不受托盘菜单栏图标的对比度外观影响。AppKit 会选择 `Placement` 指定的一侧或相反一侧，其他对齐设置和 `Gap` 不生效。与 AppKit 浮层一样，它显示期间会获得键盘焦点；设置 `Focusable` 后，点击其他位置会关闭它。内容不应在材质上覆盖背景：原生 UI 的 `c.Vibrancy()` 会报告该材质，视图只需在未使用该材质的场合自行绘制面板背景：
+在 macOS 上，`Popover` 会改用系统浮层外观：浮出窗口显示在 `NSPopover` 中，由系统绘制材质、圆角、指向锚点中央的箭头及动画。材质和箭头随应用主题变化，打开期间也会更新；不受托盘菜单栏图标的对比度外观影响。AppKit 会选择 `Placement` 指定的一侧或相反一侧，其他对齐设置和 `Gap` 不生效。与 AppKit 浮层一样，它显示期间会获得键盘焦点；设置 `Focusable` 后，点击其他位置会关闭它。内容不应在材质上覆盖背景：原生 UI 的 `c.Vibrancy()` 会报告该材质，视图只需在未使用该材质的场合自行绘制面板背景。`BackgroundColor` 用该颜色替代材质，箭头也是这个颜色（macOS 14），此时 `c.Vibrancy()` 不再报告材质：
 
 ```go
 func (app *App) about(c *ui.Context) {

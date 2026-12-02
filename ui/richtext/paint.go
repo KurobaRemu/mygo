@@ -73,6 +73,9 @@ func (v *view) paintText(p *ui.Painter, r ui.Rect, w float32) {
 		px, py := v.origin(i)
 		x, y := ox+px, oy+float32(py-v.scroll)
 		v.paintBlock(p, i, st, ox, top, pv.h, w)
+		if t, ok := pv.layout.(*rowText); ok {
+			v.paintRow(p, i, st, t, x, y)
+		}
 		pe := ps + v.para(i).n
 		if a != z && a <= pe && z >= ps && (focused || v.opts.ReadOnly) {
 			from, to := v.local(i, max(a, ps)), v.local(i, min(z, pe))
@@ -187,7 +190,7 @@ func (v *view) paintBlock(p *ui.Painter, i int, st ParagraphStyle, x, top, heigh
 func (v *view) paintWindows(p *ui.Painter, i int, x, y float32, color ui.Color) {
 	pv := v.paraLayout(i)
 	if len(pv.chunks) == 0 {
-		p.TextLayout(pv.layout, x, y, color)
+		pv.layout.Draw(p, x, y, color)
 		return
 	}
 	vis := p.Visible()
@@ -211,7 +214,7 @@ func (v *view) paintWindows(p *ui.Painter, i int, x, y float32, color ui.Color) 
 // paintMarker paints the marker of an item of a list: its bullet, its
 // number, or its check box.
 func (v *view) paintMarker(p *ui.Painter, i int, st ParagraphStyle, pv *paraView, x, y float32) {
-	if st.List == NoList || v.opts.NoMarker != nil && v.opts.NoMarker(i, st) {
+	if st.List == NoList || v.opts.HideMarker != nil && v.opts.HideMarker(i, st) {
 		return
 	}
 	look := &v.look

@@ -118,7 +118,10 @@ type window struct {
 	// a window was modal to it as it showed (holdPopover); popoverShown
 	// whether its surface was last told that some of it shows
 	// (tellPopoverOcclusion).
-	popover, popoverController  id
+	popover, popoverController id
+	// popoverBackground is the layer-backed view a BackgroundColor popover
+	// fills, under the content's safe area, so the arrow takes the color.
+	popoverBackground           id
 	popoverClosing, popoverHeld bool
 	popoverShown                bool
 	// ignoreMouse is SetIgnoreMouseEvents', and inputRegion
@@ -230,6 +233,11 @@ func (w *window) create() {
 		// the style it is created with.
 		cls = "MyGoPanel"
 		style |= styleNonactivatingPanel
+	}
+	if !o.Frameless && o.CornerRadius > 0 {
+		// AppKit draws a titled window's corners: a class of its own gives
+		// it a theme frame that draws them at the window's radius.
+		cls = cornerWindowClass(cls)
 	}
 	w.win = msgInitWindow(send(class(cls), "alloc"), sel("initWithContentRect:styleMask:backing:defer:"),
 		content, style, nsBackingStoreBuffered, false)
@@ -988,6 +996,12 @@ func (w *window) SetContentBounds(r platform.Rect) {
 }
 
 func (w *window) ContentBounds() platform.Rect {
+	if w.popoverBackground != 0 && w.win != 0 {
+		// The popover's content view reaches into the arrow's region: the
+		// content is the view in its safe area.
+		inWindow := msgConvertRectView(w.view, sel("convertRect:toView:"), NSRect{Size: msgRect(w.view, sel("bounds")).Size}, 0)
+		return rectFromMac(msgRectToRect(w.win, sel("convertRectToScreen:"), inWindow))
+	}
 	frame := msgRect(w.win, sel("frame"))
 	return rectFromMac(msgRectToRect(w.win, sel("contentRectForFrameRect:"), frame))
 }
@@ -1517,6 +1531,9 @@ func (w *window) SetBackgroundColor(c platform.Color) {
 			w.systemBacking = false
 			release(w.backing)
 			w.backing = retain(nsColor(c))
+		case w.popoverBackground != 0:
+			// A BackgroundColor popover's arrow takes the color too.
+			w.setPopoverBackground(c)
 		case w.radius > 0:
 			// The window stays clear, its corners cut off (roundContent).
 			w.systemBacking = false
@@ -2551,13 +2568,6 @@ func registerWindowClasses() {
 		method("selectKeyViewFollowingView:", selectKeyView("MyGoWindow", false)),
 		method("selectKeyViewPrecedingView:", selectKeyView("MyGoWindow", true)),
 	})
-	// The theme frame of a titled window with corners of its own
-	// (corners.go).
-	frameClass := func(cls, base string) {
-		class(cls).Class().AddMethod(sel("frameViewClassForStyleMask:"), objc.NewIMP(frameViewClassFor(base)), "#24@0:8Q16")
-	}
-	frameClass("MyGoWindow", "NSWindow")
-
 	// A panel (WindowOptions.Panel) takes the keyboard, without
 	// activating the app, and is never the main window.
 	classDef("MyGoPanel", "NSPanel", nil, []objc.MethodDef{
@@ -2571,7 +2581,6 @@ func registerWindowClasses() {
 		method("selectKeyViewFollowingView:", selectKeyView("MyGoPanel", false)),
 		method("selectKeyViewPrecedingView:", selectKeyView("MyGoPanel", true)),
 	})
-	frameClass("MyGoPanel", "NSPanel")
 
 	// A flyout's panel becomes the key window only when it takes the
 	// keyboard, and never the main window: its parent stays it.
