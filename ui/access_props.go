@@ -275,24 +275,31 @@ func (el Element) Multiline(on bool) Element {
 }
 
 // Placeholder tells assistive technology what an empty text field of your
-// own shows, as ARIA's aria-placeholder: for a custom RoleTextField
-// element (such as one using TextInputClient). It takes a string, or a
-// function, signal or memo giving one, which it follows. On a built-in
-// TextInput or TextArea element, it sets the editor's placeholder.
+// own shows, one with a TextInputClient or RoleTextField, as ARIA's
+// aria-placeholder: the field draws it itself. It takes a string, or a
+// function, signal or memo giving one, which it follows. On MyGo's own
+// fields, as a TextInput or a TokenField, it shows in the field, as their
+// own Placeholder does.
 func (el Element) Placeholder[V StringValue](v V) Element {
-	if id := el.node(); id != 0 {
-		if x := el.c.e.ext[id]; x != nil {
-			if ed, ok := x.widget.(*textEdit); ok {
-				ed.bindPlaceholder(el, v)
-				return el
-			}
-		}
-		bindString(v, func(s string) {
-			if el.node() != 0 {
-				el.prop(func(a *accessProps) { a.placeholder, a.has = s, a.has|propPlaceholder })
-			}
-		})
+	id := el.node()
+	if id == 0 {
+		return el
 	}
+	x := el.c.e.x(id)
+	set := x.setPlaceholder
+	if ed, ok := x.widget.(*textEdit); ok {
+		set = ed.setPlaceholder
+	}
+	if set == nil {
+		set = func(s string) {
+			el.prop(func(a *accessProps) { a.placeholder, a.has = s, a.has|propPlaceholder })
+		}
+	}
+	bindString(v, func(s string) {
+		if el.node() != 0 {
+			set(s)
+		}
+	})
 	return el
 }
 

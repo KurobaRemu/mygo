@@ -33,7 +33,6 @@ var typedMethods = map[string]map[string]bool{
 	"OnSubmit":         set("Autocomplete", "Combobox", "OneTimeCodeInput", "SearchField", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
 	"OnTextKey":        set("Autocomplete", "Combobox", "SearchField", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
 	"Password":         set("Autocomplete", "Combobox", "SearchField", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
-	"Placeholder":      set("Autocomplete", "Combobox", "MultiSelect", "SearchField", "ShortcutRecorder", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase", "TokenField"),
 	"Query":            set("TokenField"),
 	"Record":           set("ShortcutRecorder"),
 	"Recording":        set("ShortcutRecorder"),

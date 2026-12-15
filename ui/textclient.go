@@ -177,6 +177,7 @@ func (a *clientEditor) insert(s string, replace bool, from, to int) {
 	if c == nil {
 		return
 	}
+	a.e.mark(a.id, dirtyAccess)
 	if replace {
 		r := TextInputRange{Start: from, End: to}
 		c.ReplaceText(&r, s)
@@ -190,6 +191,7 @@ func (a *clientEditor) compose(s string, caret int, replace bool, from, to int) 
 	if c == nil {
 		return
 	}
+	a.e.mark(a.id, dirtyAccess)
 	n := UTF16Len(s)
 	sel := TextInputRange{Start: max(0, min(caret, n)), End: max(0, min(caret, n))}
 	if replace {

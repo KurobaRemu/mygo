@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo/internal/platform"
@@ -11,11 +12,11 @@ import (
 // accessClient is a TextInputClient of a widget of its own, keeping its
 // text and selection in UTF-16 code units.
 type accessClient struct {
-	text       string
-	selection  TextInputSelection
-	mark       *TextInputRange
-	readOnly   bool
-	textReads  int
+	text      string
+	selection TextInputSelection
+	mark      *TextInputRange
+	readOnly  bool
+	textReads int
 }
 
 func (c *accessClient) TextForRange(r TextInputRange) (string, TextInputRange) {
@@ -329,5 +330,57 @@ func TestAccessibilityCustomTextInputEdgeCases(t *testing.T) {
 	ro := accessNode(t, tt.Access(), RoleTextField, "ROConflict")
 	if ro.States&platform.AccessReadOnly == 0 || ro.Actions&platform.ActionSetValue != 0 {
 		t.Fatalf("TextInputOptions.ReadOnly should win: states=%v actions=%v", ro.States, ro.Actions)
+	}
+}
+
+// TestAccessTextInputClientTyped: what is typed as text events, as a
+// Tester's Type types it, is told to assistive technology in the next
+// frame though the client paints nothing again.
+func TestAccessTextInputClientTyped(t *testing.T) {
+	tt := NewTester(func() {
+		Box().Style(style.Width(200), style.Height(40)).Role(RoleTextField).Label("Field").TextInputClient(&accessClient{}).AutoFocus()
+	}, 300, 100)
+	tt.send(platform.SurfaceEvent{Kind: platform.AccessibilityOn})
+	tt.Type("a😀")
+	tt.Frame()
+	if n := accessNode(t, tt.h.access, RoleTextField, "Field"); n.Value != "a😀" || n.SelStart != 2 || n.SelEnd != 2 {
+		t.Fatalf("typed: value %q, selection %d..%d, want \"a😀\" 2..2", n.Value, n.SelStart, n.SelEnd)
+	}
+}
+
+// TestPlaceholderAfterStyle: Placeholder after a method of Element, which
+// gives a plain Element, still shows in MyGo's own fields.
+func TestPlaceholderAfterStyle(t *testing.T) {
+	hint := NewSignal("Hint")
+	tags, labels, key := NewSignalFunc([]string(nil), slices.Equal[[]string]), NewSignalFunc([]string(nil), slices.Equal[[]string]), NewSignal(KeyShortcut{})
+	tt := NewTester(func() {
+		Column().Children(func() {
+			TextInput(NewSignal("")).Label("Input").Style(style.Width(200)).Placeholder(hint)
+			TokenField(tags, []string(nil)).Label("Tokens").Style(style.Width(200)).Placeholder(hint)
+			MultiSelect(labels, []string{"a"}).Label("Labels").Style(style.Width(200)).Placeholder(hint)
+			ShortcutRecorder(key).Label("Key").Style(style.Width(200)).Placeholder(hint)
+			Box().Role(RoleComboBox).Label("Own").Style(style.Width(200)).Placeholder(hint)
+		})
+	}, 400, 400)
+	for _, want := range []string{"Hint", "Changed"} {
+		hint.Set(want)
+		tt.Frame()
+		for _, f := range []struct {
+			role AccessRole
+			name string
+		}{{RoleTextField, "Input"}, {RoleTextField, "Tokens"}, {RoleComboBox, "Own"}} {
+			if a := accessOf(t, tt, f.role, f.name); a.Placeholder != want {
+				t.Errorf("%s: placeholder %q, want %q", f.name, a.Placeholder, want)
+			}
+		}
+		shown := 0
+		for _, s := range tt.Texts() {
+			if s == want {
+				shown++
+			}
+		}
+		if shown < 2 {
+			t.Errorf("%q shows %d times, want it in the select and the recorder: %q", want, shown, tt.Texts())
+		}
 	}
 }

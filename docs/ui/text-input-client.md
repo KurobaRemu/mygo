@@ -87,10 +87,7 @@ converts `Selection()` from UTF-16 code units to runes, and reflects
 `TextInputOptions.ReadOnly()`; pair `TextInputClient` with
 `Element.Role(ui.RoleTextField)`, `Element.Label`, `Element.Placeholder`,
 `Element.Multiline`, and `Element.ReadOnly` as needed, and call
-`Element.Repaint` when the client's text or selection changes. Internal
-widgets that need rich formatting runs, line geometry, or bounded
-slicing for very large buffers can opt out by attaching `Element.Access`
-(and `Element.AccessChildren` for per-line nodes).
+`Element.Repaint` when the client's text or selection changes.
 
 ## `TextClient`
 

@@ -323,7 +323,9 @@ func (e *engine) accessTreeIn(t *platform.AccessTree, tell bool) {
 					}
 					if an.Role != platform.RoleTextField || editsText(x) {
 						keep |= platform.AccessMultiline
-						an.Placeholder = beforePlaceholder
+						if an.Role != platform.RoleComboBox || editsText(x) {
+							an.Placeholder = beforePlaceholder
+						}
 					}
 					an.States = an.States&^(own&keep) | before&own&keep
 				}
