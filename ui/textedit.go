@@ -109,6 +109,11 @@ type textEdit struct {
 	topOff       float32
 	viewW, viewH float32
 	reveal       bool
+	// scrollToX and scrollToY are where ScrollTo scrolls a text area's
+	// text, while scrollPending: the next paint goes there, its width
+	// and view known then.
+	scrollToX, scrollToY float32
+	scrollPending        bool
 
 	// unit is what the press selects by (1 runes, 2 words, 3
 	// paragraphs with their newlines), and from and to what it selected
@@ -118,8 +123,12 @@ type textEdit struct {
 
 	hist        textHistory
 	placeholder string
-	submit      func()
-	readOnly    bool
+	// lineMeasured is the height of a single line, as measureContent
+	// last found it: a change of the value that changes it lays the input
+	// out again.
+	lineMeasured float32
+	submit       func()
+	readOnly     bool
 	// maxLen is the most UTF-16 units the user may make the text
 	// (MaxLength), none when <= 0; onPaste sees a paste first (OnPaste).
 	maxLen  int
@@ -188,6 +197,7 @@ const maxLaid = 512
 // newTextEdit returns the editor of the element id, editing value or buf.
 func newTextEdit(e *engine, id nodeID, value *Signal[string], buf *TextBuffer, multi bool) *textEdit {
 	ed := &textEdit{e: e, id: id, gen: e.n(id).gen, value: value, buf: buf, multi: multi, width: -1}
+	middlePaste = (*engine).pastePrimary
 	if buf != nil {
 		snap := buf.Snapshot()
 		ed.load(rope.TextOf(snap.root))
@@ -203,7 +213,7 @@ func newTextEdit(e *engine, id nodeID, value *Signal[string], buf *TextBuffer, m
 	x.onScroll = ed.scrollBy
 	e.n(id).flags |= flagTextInput | flagFocusable | flagClickable
 	x.onKey = ed.key
-	x.onPointer = ed.pointer
+	x.onPointer, x.fingerPans = ed.pointer, false
 	x.draw = ed.draw
 	// Tab into a field selects its text, as the platforms' fields do: the
 	// keys typed then replace it.
@@ -587,7 +597,11 @@ func (ed *textEdit) measureContent(maxW, maxH float32) (float32, float32) {
 	// place.
 	_, _, lh := ed.e.text.Metrics(ts)
 	if !ed.multi {
-		return 0, lh
+		// Its line, and its value's and its placeholder's, which fall
+		// back to fonts whose lines may be taller, as Noto Nastaliq
+		// Urdu's beside a Latin font's: they show whole (#2016).
+		ed.lineMeasured = ed.lineHeight(lh)
+		return 0, ed.lineMeasured
 	}
 	if maxW < inf {
 		// The width its lines wrap at, which its first baseline reads.
@@ -622,6 +636,17 @@ func (ed *textEdit) measureContent(maxW, maxH float32) (float32, float32) {
 		h = min(max(ed.height(), lo), hi)
 	}
 	return 0, h
+}
+
+// lineHeight returns the height of a single-line input's line, at least
+// lh, its font's.
+func (ed *textEdit) lineHeight(lh float32) float32 {
+	ed.setWidth(inf)
+	h := max(lh, ed.layoutOf(0).Height)
+	if ed.placeholder != "" {
+		h = max(h, ed.e.text.Layout(ed.params(ed.placeholder)).Height)
+	}
+	return h
 }
 
 // firstBaseline returns how far below the top of the input its first
@@ -923,6 +948,12 @@ func (ed *textEdit) change() {
 			bits |= dirtyLayout
 		}
 	}
+	if !ed.multi && ed.lineMeasured > 0 && bits&dirtyLayout == 0 {
+		_, _, lh := ed.e.text.Metrics(ed.e.textStyleOf(ed.id).ts)
+		if ed.lineHeight(lh) != ed.lineMeasured {
+			bits |= dirtyLayout
+		}
+	}
 	ed.e.mark(ed.id, bits)
 	ed.blink()
 }
@@ -947,6 +978,8 @@ func (ed *textEdit) appChanged() {
 
 // moved repaints the input after the caret moved.
 func (ed *textEdit) moved() {
+	// The caret takes over from a ScrollTo on its way.
+	ed.e.stopScroll(ed.id)
 	ed.reveal = true
 	ed.revealAround()
 	ed.hist.last = editOther
@@ -977,6 +1010,33 @@ func (ed *textEdit) clean(s string) string {
 // alive reports whether the field is still there: its node not removed,
 // its id not another's.
 func (ed *textEdit) alive() bool {
+	if int(ed.id) >= len(ed.e.nodes) {
+		return false
+	}
 	n := ed.e.n(ed.id)
 	return n.gen == ed.gen && n.flags&flagRemoved == 0
+}
+
+// ownScroll returns where a text area's text is scrolled to, or where a
+// ScrollTo the next paint makes takes it: Element.ScrollTo's offset.
+func (ed *textEdit) ownScroll() (x, y float32) {
+	if ed.scrollPending {
+		return ed.scrollToX, ed.scrollToY
+	}
+	return ed.scrollX, ed.scrollY
+}
+
+// ownScrollTo scrolls a text area's text to (x, y), at the next paint,
+// as Element.ScrollTo does, without moving the caret or the selection:
+// a NoWrap area's sideways too. A single-line input does not scroll.
+func (ed *textEdit) ownScrollTo(x, y float32) {
+	if !ed.multi || !ed.alive() {
+		return
+	}
+	if x != x || y != y {
+		panic("ui: ScrollTo to NaN")
+	}
+	ed.scrollToX, ed.scrollToY, ed.scrollPending = x, y, true
+	ed.reveal = false
+	ed.e.mark(ed.id, dirtyPaint|dirtyAccess)
 }

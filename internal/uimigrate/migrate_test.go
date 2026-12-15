@@ -145,7 +145,7 @@ func TestCounterBuilds(t *testing.T) {
 		t.Fatal(err)
 	}
 	gomod := "module example.com/counter\n\nrequire github.com/egoist/mygo v0.0.0\n\nreplace github.com/egoist/mygo => " + repo + "\n"
-	for _, line := range strings.Split(string(mod), "\n") {
+	for line := range strings.SplitSeq(string(mod), "\n") {
 		if strings.HasPrefix(line, "go ") {
 			gomod += line + "\n"
 		}
@@ -360,6 +360,14 @@ func TestOtherCode(t *testing.T) {
 			},
 		},
 		{
+			name: "terminal view and unrelated views",
+			src: "package app\n\nimport (\n\t\"github.com/egoist/mygo/ui\"\n\t\"github.com/egoist/mygo/plugins/terminal\"\n\t\"example.org/other\"\n)\n\n" +
+				"func pane(c *ui.Context, t *terminal.Terminal) {\n\te := terminal.View(c, t)\n\te.Fill()\n\tother.View().Fill()\n}\n\n" +
+				"func render(terminal other.Widget) { terminal.View().Fill() }\n",
+			want:  []string{"e := terminal.View(t)", "other.View().Fill()", "terminal.View().Fill()"},
+			notes: []string{".Fill is an attribute now"},
+		},
+		{
 			name: "another ui",
 			src:  "package app\n\nimport ui \"example.org/other/ui\"\n\nfunc render(c *ui.Context) *ui.Element { return ui.Column(c).Padding(4) }\n",
 		},
@@ -412,6 +420,21 @@ func TestOtherCode(t *testing.T) {
 			src: "package app\n\nimport (\n\ts \"github.com/egoist/mygo/style\"\n\t\"github.com/egoist/mygo/ui\"\n)\n\n" +
 				"func font() s.Attr { return s.Of(s.FontSize(14)) }\n\n" +
 				"func shape(spans []ui.Span) int {\n\treturn len(ui.ShapeRichTextWith(spans, font(), ui.TextShape{}).Runes)\n}\n",
+		},
+		{
+			// 1.0 code keeps a layout in a field, with no TODO.
+			name: "1.0 text layout",
+			src: "package app\n\nimport (\n\ts \"github.com/egoist/mygo/style\"\n\t\"github.com/egoist/mygo/ui\"\n)\n\n" +
+				"type label struct{ layout *ui.TextLayout }\n\n" +
+				"func (l *label) shape() { l.layout = ui.ShapeText(\"hi\", s.FontSize(14), 0) }\n",
+			not: []string{"TODO"},
+		},
+		{
+			name: "0.11 text layout",
+			src: "package app\n\nimport \"github.com/egoist/mygo/ui\"\n\ntype label struct{ layout *ui.TextLayout }\n\n" +
+				"func (l *label) body(c *ui.Context) { ui.Text(c, \"hi\") }\n",
+			want:  []string{"func (l *label) body() {"},
+			notes: []string{"Caret and CaretAt return (x, y, h)"},
 		},
 		{
 			name: "a With of another type",

@@ -61,6 +61,48 @@ func TestPoseMovesInFramesThatOnlyPaint(t *testing.T) {
 	}
 }
 
+// A pose coming to rest in frames that only paint tells Transitioning
+// so in the frame it settles, without a layout to see it.
+func TestPoseSettlesInFramesThatOnlyPaint(t *testing.T) {
+	moved := NewSignal(false)
+	var card Element
+	tt := NewTester(func() {
+		card = Box().Style(style.Dynamic(func() style.Attr {
+			st := style.Of(style.Width(40), style.Height(40), Animate(poseLinear))
+			if moved.Get() {
+				st = style.Of(st, style.X(100))
+			}
+			return st
+		}))
+	}, 200, 100)
+	moving := card.Transitioning()
+	var seen []bool
+	Watch(moving.Get, func(on, _ bool) { seen = append(seen, on) })
+	moved.Set(true)
+	tt.Frame()
+	before := tt.Stats()
+	tt.Advance(16 * time.Millisecond)
+	if !moving.Get() {
+		t.Fatal("on its way, the card is not transitioning")
+	}
+	for range 10 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	// Only the Watch runs, for Transitioning: nothing lays out again.
+	if d := diff(tt.Stats(), before); d.Measured != 0 || d.Arranged != 0 {
+		t.Fatalf("moving, the frames measured %d and arranged %d nodes", d.Measured, d.Arranged)
+	}
+	if b := card.Bounds(); b.X != 100 {
+		t.Fatalf("at rest, the card shows at %v", b.X)
+	}
+	if moving.Get() {
+		t.Error("the card at rest is transitioning")
+	}
+	if len(seen) != 3 || !seen[1] || seen[2] {
+		t.Errorf("Transitioning went %v, not false, true, false", seen)
+	}
+}
+
 func TestPoseWithoutMotion(t *testing.T) {
 	lifted := NewSignal(false)
 	var card Element

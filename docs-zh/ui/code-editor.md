@@ -71,6 +71,20 @@ if buf.MixedLineEndings() {
 }
 ```
 
+应用可以用 `Snapshot.LineEndingAt(i)` 读取每行原始的行尾。没有行尾时返回空字符串。`EditWithLineEndings` 保存替换文本 `Text` 中提供的行尾，字节偏移仍与 `Edit` 一样按统一成 LF 的文本计算。下面用两个替换交换带行尾的前两行，遇到空行时也能保持两个换行独立。
+
+```go
+s := buf.Snapshot()
+if s.LineEndingAt(1) != "" {
+	buf.EditWithLineEndings(
+		editor.Edit{Start: 0, End: s.LineStart(1), Text: s.Line(1) + s.LineEndingAt(1)},
+		editor.Edit{Start: s.LineStart(1), End: s.LineStart(2), Text: s.Line(0) + s.LineEndingAt(0)},
+	)
+}
+```
+
+显式提供的行尾会随文件保存，也可以撤销。即使只改了行尾，这条规则仍适用。`Edit` 和 `Set` 则和粘贴一样，按顺序沿用被替换的行尾，之后沿用编辑位置的行尾。
+
 缓冲区使用由文本块组成的持久化 rope；`Snapshot` 是一个不可变的版本，可以在任何 goroutine 中无锁读取。从另一个 goroutine 编辑时，调用 `c.Post`（或 `Window.Update`）。
 
 ## 编辑
@@ -103,7 +117,7 @@ ui.Button("Sort lines").OnClick(func() {
 - `Selections`、`Selection`、`SetSelections`、`Select`、`Cursor`、`CursorPos`、`SelectedText`、`Insert`、`GoTo` 和 `ScrollTo`；
 - `Find`、`FindMatches`、`FindQuery` 和 `SetFindQuery`；
 - `Fold`、`Unfold`、`Folded` 和 `FoldImports`；
-- `Focused`、`VisibleLines`、`ScrollY`、`SetScrollY`、`ScrollX`、`SetScrollX`、`ViewportHeight` 和 `LineTop`（`LineTop(buf.LineCount())` 是内容的总高度）。
+- `Focused`、`VisibleLines`、`ScrollY`、`SetScrollY`、`ScrollX`、`MaxScrollX`、`SetScrollX`、`ViewportHeight` 和 `LineTop`（`LineTop(buf.LineCount())` 是内容的总高度）。
 
 `OnInput` 在编辑器处理之前截获 `editor.InputEvent` 值（按键、`editor.InputText`、`editor.InputCommand`、指针、滚动）；返回 true 表示消费了该事件。`NoInputMethod` 在获得焦点期间禁用系统输入法，让按键以 `editor.InputText` 的形式直接到达 `OnInput`（适用于模式编辑，例如 Vim 的普通模式；浏览器无法禁用输入法）：
 
@@ -120,13 +134,15 @@ st.OnInput = func(ev editor.InputEvent) bool {
 
 ## 选项
 
-- `SoftWrap` 在编辑器的宽度或 `WrapColumn` 处换行；CJK 换行遵守开标点和闭标点的规则。
-- `LineNumbers`（`LineNumbersOn`、`LineNumbersRelative`、`LineNumbersOff`）、`GutterDigits`（为零时取 3）、`GutterMarks` 和 `OnGutterClick`。
+- `SoftWrap` 在编辑器的宽度或 `WrapColumn` 处换行；CJK 换行遵守开标点和闭标点的规则。`WrapIndent` 决定一行折出的后续各行从哪里开始：与该行同样缩进（`WrapIndentSame`，默认）、顶格（`WrapIndentNone`）或再缩进一级（`WrapIndentDeeper`）。
+- `LineNumbers`（`LineNumbersOn`、`LineNumbersRelative`、`LineNumbersOff`）、`GutterDigits`（为零时取 3）、`GutterPadding`（行号栏与文本之间的间距：为零时有行号栏取 4 DIP、没有时取 8 DIP，为负时没有间距）、`GutterMarks` 和 `OnGutterClick`。
+- 在 `View` 中，`Theme.ActiveLineGutter` 为光标所在行及其折行的行号栏填充背景。即使启用 `DiffState.Editable`，`DiffView` 也使用差异视图的行号栏样式。`Theme.GutterBorder` 沿行号栏右边缘的内侧绘制分隔线，取代最外层缩进引导线。两种颜色默认透明。
 - `LineBackgrounds` 和 `TextBackgrounds` 在文本和选区下方填充整行或字节区段；`st.Version()` 变化时重新计算它们。
 - `TabSize` 和 `Indent`（`IndentAuto`、`IndentSpaces`、`IndentTabs`、`IndentDetect`，以及独立的 `DetectIndent`）。
 - `Whitespace`（`WhitespaceSelection`、`WhitespaceNone`、`WhitespaceAll`、`WhitespaceTrailing`、`WhitespaceBoundary`）。
 - `WrapGuides`（例如 `[]int{80, 100}`）和 `NoIndentGuides`。
 - `ReadOnly`、`Placeholder`、`Label`、`NoAutoClose`、`NoFolding`、`NoActiveLine`、`NoScrollPastEnd`、`ScrollMargin`（为零时取 3；负数表示去掉边距）。
+- `NoExtendCommentsAtEnd`：在行注释末尾按 Enter 会离开注释，新行保留缩进，不带注释符；在注释其余文字之前按 Enter，其余文字仍保留注释。
 - `FitContent` 让编辑器的高度等于其各行的高度，以便嵌入滚动视图中；查找栏和“转到行”栏会贴在可见区域的顶部。
 - `KeepScrollbars`、`NoScrollbars` 和 `Scrollbar`（`editor.ScrollbarStyle`）：
 
@@ -139,16 +155,57 @@ st.OnInput = func(ev editor.InputEvent) bool {
   }
   ```
 
+- `NoScrollbarCarets` 隐藏垂直滚动条上的光标位置标记，保留滚动条滑块及更改、搜索和诊断标记。
 - `Font`（`editor.Font`）和 `LineHeight`（默认是 13 DIP 的等宽字体，1.5 倍行高）。
 - `CursorShape`（`CursorBar`、`CursorBlock`、`CursorUnderline`、`CursorNone`）。
 - `DiffBase`（`*editor.Buffer`）在行号栏中显示新增、修改和删除的标记（Cmd+F8 跳到下一处更改，Cmd+Alt+Z 还原更改）。
+- `ChangeColumn` 在 `DiffBase` 尚未设置时也保留标记所在的那一列，这样文件打开后才读到基准时，文字不会移动。
 - `ContextMenu func(m *ui.Menu)` 向上下文菜单追加自定义项。
 
 ## 语言与高亮
 
 `LanguageFor`、`LanguageForText`（检查 shebang）、`LanguageNamed` 和 `Languages` 来自 `ui/syntax` 包（由 `ui/editor` 重新导出）。内置了 35 种以上的语言，包括 Go、JavaScript、TypeScript、JSON、Python、Rust、C、C++、Java、Kotlin、Scala、Swift、Dart、C#、shell、YAML、TOML、SQL、R、Ruby、Lua、PHP、CSS、HTML、ERB、Svelte、XML、Markdown、diff、Dockerfile、Makefile、Protobuf、GraphQL、Zig、Nix、Jinja 和 HCL。
 
-用 `editor.TokenizerFunc` 定义自定义语言：
+### 自定义语言
+
+用注释、字符串、单词和运算符描述你自己的语言，`editor.NewLexer` 就会生成它的分词器，大多数内置语言用的也是这个分词器：
+
+```go
+tokenizer, err := editor.NewLexer(editor.LexerRules{
+	LineComments:  []string{"--"},
+	BlockComments: [][2]string{{"--[[", "]]"}},
+	Strings: []editor.StringRule{
+		{Open: "[[", Close: "]]", Multiline: true},
+		{Open: `"`, Close: `"`, Escape: '\\'},
+		{Open: "'", Close: "'", Escape: '\\'},
+	},
+	Words: map[string]editor.TokenKind{
+		"function": editor.TokenKeyword,
+		"local":    editor.TokenKeyword,
+		"end":      editor.TokenKeyword,
+		"nil":      editor.TokenConstant,
+	},
+	Calls:     true, // name( is a function
+	Operators: "+-*/%^#=<>~:",
+})
+if err != nil {
+	return err
+}
+lang := &editor.Language{
+	Name:           "Lua",
+	Extensions:     []string{".lua"},
+	LineComment:    "--",
+	Brackets:       []editor.BracketPair{{Open: "(", Close: ")"}, {Open: "{", Close: "}"}},
+	IncreaseIndent: regexp.MustCompile(`\b(then|do|else|function\b.*\))\s*$`),
+	DecreaseIndent: regexp.MustCompile(`^\s*(end|else|elseif|until)\b`),
+	Tokenizer:      tokenizer,
+}
+st.Buffer.SetLanguage(lang)
+```
+
+`LexerRules` 还支持插值、字符串前缀、嵌套注释、注解和不区分大小写的关键字。这些规则是普通数据，因此应用可以用自己的格式从用户添加的文件中读取它们：遇到无法遵循的规则，`NewLexer` 会返回错误。`LanguageFor` 和 `Languages` 只认识内置语言，所以请先用你自己的语言匹配文件。只有当应用查找内置语言，或显示补丁或 Markdown 时，内置语言才会链接进应用。
+
+对于规则无法描述的语言，用 `editor.TokenizerFunc` 编写分词器：
 
 ```go
 lang := &editor.Language{
@@ -206,7 +263,8 @@ st.SetDiagnostics(buf.Version(), lsp.Diagnostics())
 - `SetInlays` 显示内嵌提示；`SetSuggestion` 显示可按 Tab 接受的幽灵文本。
 - `OnDefinition` 在 Cmd+单击（`MultiCursorModifier` 为 `ui.Cmd` 时是 Alt+单击）和 F12 时运行；`NoDefinitionClick` 和 `NoDefinitionLink` 用于自定义链接行为。
 - `ShowPopup(offset, func(panel ui.Element))` 在 `offset` 下方打开一个可获得焦点的面板（在 `panel.OnKey` 上处理按键）；Escape、在外部按下、一次编辑或 `ClosePopup` 会关闭它，并把焦点还给编辑器。
-- `Rect(offset)`、`TextX()` 和 `OffsetAt(p)` 在字节偏移量与编辑器盒子中的坐标之间转换。
+- `Rect(offset)`、`TextX()` 和 `OffsetAt(p)` 在字节偏移量与编辑器内容盒中的坐标之间转换。
+- 绘制覆盖层时，以编辑器内容盒的左边缘为 x 坐标原点，单位为 DIP。内容盒位于边框和内边距的内侧。`GutterWidth()` 给出行号栏的右边缘，横向滚动时保持固定。`ColumnX(col)` 给出从 0 开始的引导列在横向滚动后、像素取整前的 x 坐标。
 
 ## 替换区段
 
@@ -307,6 +365,15 @@ th := editor.DefaultTheme(ui.Current().Theme())
 th.Tokens[editor.TokenKeyword] = editor.TokenStyle{Color: s.RGB(0xc6, 0x78, 0xdd), Bold: true}
 st.Theme = th
 ```
+
+除 `Color`、`Bold`、`Italic` 外，`TokenStyle` 还能给标记加 `Underline`（下划线）或 `Strikethrough`（删除线），换用另一个 `Font` 字体族（如正文里的行内代码），按 `SizeScale` 缩放行的字号，并用 `BaselineShift` 抬高或降低（上标、下标）：
+
+```go
+th.Tokens[editor.TokenCode].Font = "monospace"
+th.Tokens[editor.TokenDeleted].Strikethrough = true
+```
+
+装饰线画在排好的文字之上，只改它们（或 `Color`）不会重新排版。行高保持不变：要放大整行（如标题），用 `SetLineStyles`。
 
 ### 栏与浮层
 

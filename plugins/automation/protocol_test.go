@@ -300,6 +300,8 @@ func TestInputRequest(t *testing.T) {
 		`[{"type": "key", "key": "Hyper+A"}]`,
 		`[{"type": "key", "key": "VolumeUp"}]`,
 		`[{"type": "click", "button": "fourth"}]`,
+		`[{"type": "click", "clicks": 100000}]`,
+		`[{"type": "click", "clicks": 9}]`,
 		`[{"type": "click", "mods": ["fn"]}]`,
 		`[{"type": "text"}]`,
 	} {
@@ -310,6 +312,13 @@ func TestInputRequest(t *testing.T) {
 		if len(d.sent) != n {
 			t.Errorf("%s: sent events before failing", events)
 		}
+	}
+	n := len(d.sent)
+	if m := do(t, d, `{"id": 1, "method": "input", "params": {"events": [{"type": "click", "clicks": 8}]}}`); m["error"] != nil {
+		t.Errorf("clicks 8: %v", m["error"])
+	}
+	if len(d.sent) != n+17 {
+		t.Errorf("clicks 8 sent %d events, want 17 (move plus 8 pairs)", len(d.sent)-n)
 	}
 }
 
@@ -435,8 +444,14 @@ func TestStaleSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.(*net.UnixListener).SetUnlinkOnClose(false)
-	l.Close()
+	// As an app that ended without closing it.
+	switch l := l.(type) {
+	case *net.UnixListener:
+		l.SetUnlinkOnClose(false)
+		l.Close()
+	case *unlinking:
+		l.UnixListener.Close()
+	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatal("no socket left: ", err)
 	}

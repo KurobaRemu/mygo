@@ -21,12 +21,20 @@ import (
 // with the colors of their tokens, in the bold and italic faces their
 // styles ask for. An editor has one; a diff one per side.
 type view struct {
+	// semantic are the colors given over the highlighter's.
+	semantic semanticTokens
 	buf      *Buffer
 	text     rope.Text
 	version  uint64
 	hl       Highlighter // the buffer's, as of the last frame
 	hlGen    int         // counts the highlighters the view had
 	readOnly bool
+	// bracketColors colors the brackets by their depth.
+	bracketColors bool
+	// depths are how deep the brackets nest at the lines, and indents
+	// those of the lines, for the headers of scopes.
+	depths  bracketDepths
+	indents lineIndents
 
 	font       Font
 	style      text.Style
@@ -38,17 +46,22 @@ type view struct {
 	tabSize    int
 	wrap       bool
 	wrapWidth  float32
-	scale      float32
-	theme      *Theme
+	// wrapIndentMode is where the rows after a wrapped line's first start.
+	wrapIndentMode WrapIndent
+	scale          float32
+	theme          *Theme
 	// sys is the text system of the window the editor draws in, which
 	// build sets of the context each frame: a Tester's window shapes
 	// apart from the others' shared system (#1722). A view styled before
 	// a frame built it shapes in the shared one.
 	sys *text.System
-	// faces are the faces of the kinds of tokens, by the theme; styled
-	// tells whether any is not the regular one.
-	faces  [tokenKinds]uint8
-	styled bool
+	// faces maps each TokenKind to its index in faceTable (0 is the line's
+	// regular face); styled tells whether any token uses a non-regular face.
+	// hasDecorations tells whether any token draws underline or strikethrough.
+	faces          [tokenKinds]uint8
+	faceTable      []tokenFace
+	styled         bool
+	hasDecorations bool
 
 	heights heights
 	// inlays are texts shown in lines that are not part of them, sorted
@@ -72,11 +85,14 @@ type view struct {
 	replVersion uint64
 	// blocks are the app's elements between lines, sorted by where they
 	// go (State.SetBlocks), and blockScratch the slice the next are kept
-	// in; nextBlock is the last id given. rows are what they take in the
-	// heights, as of rowsHeight, rowsFolded and rowsRepls, unless block
-	// identity, order, line, placement or effective height changed.
+	// in; nextBlock is the last id given. blockKeys is a scratch map of
+	// the blocks' keys, kept so that setting keyed blocks again allocates
+	// nothing. rows are what they take in the heights, as of rowsHeight,
+	// rowsFolded and rowsRepls, unless block identity, order, line,
+	// placement or effective height changed.
 	blocks, blockScratch appBlocks
 	nextBlock            int
+	blockKeys            map[any]int
 	rows                 []block
 	rowsHeight           float32
 	rowsFolded           []lineSpan // independent snapshot of the fold cache
@@ -102,9 +118,9 @@ type view struct {
 	faceScratch []faceRun
 	spanScratch []text.Span
 
-	// faceWidths measure the bold and italic faces, by face, as widths
-	// does the regular one (faceWidths[0] is unused).
-	faceWidths [4]charWidths
+	// faceWidths measure non-regular token faces by faceTable index, as
+	// widths does the regular one (faceWidths[0] is unused).
+	faceWidths []charWidths
 	// lineStyles are the app's styles of lines, sorted by line
 	// (State.SetLineStyles), laid out by the views of styleViews, one per
 	// font and line height, which styleGen marks in use; stylesDirty asks
@@ -145,8 +161,11 @@ type lineLayout struct {
 	toks  []Token
 	exact bool      // toks from a confirmed state
 	faces []faceRun // the faces of toks, none when all are regular
-	width float32
-	used  uint64
+	// rainbow keeps the colors of the line's brackets, which a long line
+	// has too many of to find each time it paints.
+	rainbow rainbowSpans
+	width   float32
+	used    uint64
 	// owner is the view that laid it out: the editor's, or for a styled
 	// line its style's (styledView), whose metrics its rows have.
 	owner                      *view
@@ -192,14 +211,35 @@ type rowPiece struct {
 
 const pieceBytes = 2048
 
-// The faces of text: the font's regular one, or bold, italic or both,
-// as the styles of tokens ask.
-const (
-	faceBold uint8 = 1 << iota
-	faceItalic
-)
+// tokenFace holds the shaping-affecting attributes of a TokenStyle.
+// Zero value is the line's regular face.
+type tokenFace struct {
+	bold          bool
+	italic        bool
+	font          string
+	sizeScale     float32
+	baselineShift float32
+}
 
-// faceRun is a run of a line's displayed text in a face, up to the
+func normalizeTokenFace(ts TokenStyle) tokenFace {
+	scale := ts.SizeScale
+	if math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) || scale <= 0 || scale == 1 {
+		scale = 0
+	}
+	shift := ts.BaselineShift
+	if math.IsNaN(float64(shift)) || math.IsInf(float64(shift), 0) || shift == 0 {
+		shift = 0
+	}
+	return tokenFace{
+		bold:          ts.Bold,
+		italic:        ts.Italic,
+		font:          ts.Font,
+		sizeScale:     scale,
+		baselineShift: shift,
+	}
+}
+
+// faceRun is a run of a line's displayed text in a faceTable entry, up to the
 // displayed byte end; bytes past the last run are regular. A run of obj
 // is of inline objects that wide, the elements replacements show.
 type faceRun struct {
@@ -366,10 +406,13 @@ func (w *charWidths) width(s string) float32 {
 
 // widthsOf returns the widths of a face.
 func (v *view) widthsOf(face uint8) *charWidths {
-	if face == 0 {
+	if face == 0 || int(face) >= len(v.faceTable) {
 		return &v.widths
 	}
-	w := &v.faceWidths[face&3]
+	if len(v.faceWidths) <= int(face) {
+		v.faceWidths = append(v.faceWidths, make([]charWidths, int(face)+1-len(v.faceWidths))...)
+	}
+	w := &v.faceWidths[face]
 	w.reset(v.faceStyle(face), v.sys)
 	return w
 }
@@ -377,10 +420,20 @@ func (v *view) widthsOf(face uint8) *charWidths {
 // faceStyle returns the style of the editor's font in a face.
 func (v *view) faceStyle(face uint8) text.Style {
 	s := v.style
-	if face&faceBold != 0 {
+	if face == 0 || int(face) >= len(v.faceTable) {
+		return s
+	}
+	tf := v.faceTable[face]
+	if tf.font != "" {
+		s.Family = tf.font
+	}
+	if tf.sizeScale > 0 {
+		s.Size = v.style.Size * tf.sizeScale
+	}
+	if tf.bold {
 		s.Weight = v.boldWeight()
 	}
-	if face&faceItalic != 0 {
+	if tf.italic {
 		s.Italic = true
 	}
 	return s
@@ -456,7 +509,7 @@ func (v *view) setStyle(f Font, lineHeight, scale float32, tabSize int) {
 	if v.textGen != gen {
 		v.textGen = gen
 		v.widths.other = nil
-		v.faceWidths = [4]charWidths{}
+		clear(v.faceWidths)
 		v.shaped.prev, v.shaped.cur = nil, nil
 	}
 	v.font, v.style, v.lineHeight, v.tabSize, v.scale = f, style, lh, tabSize, scale
@@ -478,24 +531,50 @@ func (v *view) setStyle(f Font, lineHeight, scale float32, tabSize int) {
 }
 
 // setTheme sets the theme, laying out lines anew when the faces of
-// tokens change.
+// tokens change. Decoration-only changes (Color, Underline, Strikethrough)
+// keep existing shaped layouts.
 func (v *view) setTheme(ct *Theme) {
 	v.theme = ct
 	var faces [tokenKinds]uint8
+	var tableBuf [tokenKinds + 1]tokenFace
+	n := 1 // index 0 is always the regular face
 	styled := false
+	hasDecor := false
 	for k, ts := range ct.Tokens {
-		if ts.Bold {
-			faces[k] |= faceBold
+		if ts.Underline || ts.Strikethrough {
+			hasDecor = true
 		}
-		if ts.Italic {
-			faces[k] |= faceItalic
+		tf := normalizeTokenFace(ts)
+		if tf == (tokenFace{}) {
+			continue
 		}
-		styled = styled || faces[k] != 0
+		styled = true
+		idx := uint8(0)
+		for i := 1; i < n; i++ {
+			if tableBuf[i] == tf {
+				idx = uint8(i)
+				break
+			}
+		}
+		if idx == 0 {
+			idx = uint8(n)
+			tableBuf[n] = tf
+			n++
+		}
+		faces[k] = idx
 	}
-	if faces != v.faces {
-		v.faces, v.styled = faces, styled
+	v.hasDecorations = hasDecor
+	if faces != v.faces || !slices.Equal(tableBuf[:n], v.faceTable) {
+		v.faces = faces
+		v.faceTable = slices.Clone(tableBuf[:n])
+		v.styled = styled
+		v.faceWidths = nil
 		v.lines.m = nil
 		v.measured.reset()
+		if v.wrap {
+			v.heights.wraps.reset(v.text.LineCount(), true)
+			v.wrapAt = 0
+		}
 	}
 }
 
@@ -506,8 +585,24 @@ func (v *view) setWrap(on bool, width float32) {
 		return
 	}
 	v.wrap, v.wrapWidth = on, width
+	v.rewrap()
+}
+
+// setWrapIndent sets where the rows after a wrapped line's first start.
+func (v *view) setWrapIndent(m WrapIndent) {
+	if m == v.wrapIndentMode {
+		return
+	}
+	v.wrapIndentMode = m
+	if v.wrap {
+		v.rewrap()
+	}
+}
+
+// rewrap measures the rows of the lines again.
+func (v *view) rewrap() {
 	v.stylesDirty = true
-	v.heights.wraps.reset(v.text.LineCount(), on)
+	v.heights.wraps.reset(v.text.LineCount(), v.wrap)
 	v.heights.dirty = true
 	v.wrapAt = 0
 	v.lines.m = nil
@@ -522,6 +617,7 @@ func (v *view) setBuffer(b *Buffer) {
 	v.buf = b
 	v.text, v.version = b.snapshot()
 	v.hl = nil
+	v.depths, v.indents = bracketDepths{}, lineIndents{}
 	v.lines.m = nil
 	v.measured.reset()
 	v.heights.setLines(v.text.LineCount())
@@ -555,6 +651,7 @@ func (v *view) sync(moved func(cs []change)) bool {
 		// Too far behind the buffer's log to follow its edits: the
 		// changes of the lines between the text it had and the text.
 		cs := changesBetween(old, text)
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
 		v.heights.setLines(text.LineCount())
 		v.heights.wraps.reset(text.LineCount(), v.wrap)
 		v.wrapAt = 0
@@ -581,6 +678,8 @@ func (v *view) sync(moved func(cs []change)) bool {
 			v.heights.wraps.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.measured.splice(c.newLine, c.oldEndLine-c.oldLine+1, c.newEndLine-c.newLine+1)
 			v.wrapAt = min(v.wrapAt, c.newLine)
+			v.depths.invalidate(c.newLine)
+			v.indents.invalidate(c.newLine)
 		}
 		for i := range v.inlays {
 			v.inlays[i].at = mapOffset(v.inlays[i].at, cs, biasRight)
@@ -610,6 +709,24 @@ func (v *view) sync(moved func(cs []change)) bool {
 func (v *view) moveLines(cs []change) {
 	if len(v.lines.m) == 0 || len(cs) == 0 {
 		return
+	}
+	// One edit that keeps its line numbers can reuse the cache in place.
+	// A batch can shift lines between edits even if the total is unchanged.
+	if len(cs) == 1 {
+		c := cs[0]
+		if c.oldLine == c.newLine && c.oldEndLine == c.newEndLine {
+			for n, l := range v.lines.m {
+				if n < c.newLine {
+					continue
+				}
+				if n < c.newEndLine || n == c.newEndLine && !c.keepsEndLine {
+					delete(v.lines.m, n)
+				} else {
+					l.exact = false
+				}
+			}
+			return
+		}
 	}
 	moved := make(map[int]*lineLayout, len(v.lines.m))
 	first := cs[0].newLine
@@ -685,6 +802,7 @@ func (v *view) followHighlighter() Highlighter {
 		v.hl = hl
 		v.lines.m = nil
 		v.hlGen++
+		v.depths, v.indents = bracketDepths{}, lineIndents{}
 		if v.styled {
 			// Its tokens may show in other faces, of other widths.
 			v.measured.reset()
@@ -716,6 +834,7 @@ func (v *view) line(n int) *lineLayout {
 			// A guess: the highlighter may know better now. The layout
 			// depends on the tokens only through their faces.
 			l.toks, l.exact = v.tokens(n, l.text, l.toks[:0])
+			l.rainbow.ok = false
 			if v.styled {
 				v.faceScratch = v.facesOf(l, v.faceScratch[:0])
 				if !slices.Equal(v.faceScratch, l.faces) {
@@ -958,9 +1077,22 @@ func (v *view) spansIn(s string, faces []faceRun, a, b int) string {
 			continue
 		}
 		runes += utf8.RuneCountInString(s[from:to])
-		sp := text.Span{End: runes, Italic: r.face&faceItalic != 0}
-		if r.face&faceBold != 0 {
-			sp.Weight = v.boldWeight()
+		sp := text.Span{End: runes}
+		if r.face != 0 && int(r.face) < len(v.faceTable) {
+			tf := v.faceTable[r.face]
+			sp.Italic = tf.italic
+			if tf.bold {
+				sp.Weight = v.boldWeight()
+			}
+			if tf.font != "" {
+				sp.Family = tf.font
+			}
+			if tf.sizeScale > 0 {
+				sp.Size = v.style.Size * tf.sizeScale
+			}
+			if tf.baselineShift != 0 {
+				sp.BaselineShift = tf.baselineShift
+			}
 		}
 		if r.obj > 0 {
 			// Standing on the baseline as the font does, so that the row's
@@ -1457,10 +1589,17 @@ func lastBreak(s string, start, end int) int {
 }
 
 // wrapIndent is how far rows after the first are indented: as far as the
-// line, but no more than half the wrap width.
+// line, none or a level more (WrapIndent), but no more than half the wrap
+// width.
 func (v *view) wrapIndent(s string) float32 {
+	if v.wrapIndentMode == WrapIndentNone {
+		return 0
+	}
 	n := len(s) - len(strings.TrimLeft(s, " "))
 	w := v.widths.width(s[:n])
+	if v.wrapIndentMode == WrapIndentDeeper {
+		w += float32(v.tabSize) * v.widths.width(" ")
+	}
 	return min(w, v.wrapWidth/2)
 }
 
@@ -1697,6 +1836,16 @@ func (v *view) colorsOf(l *lineLayout, out *runColors) {
 		out.ends = append(out.ends, l.toDisp(t.End, false))
 		out.colors = append(out.colors, v.theme.TokenColor(t.Kind))
 	}
+	if v.bracketColors {
+		v.rainbowBrackets(l, out)
+	}
+	lineEnd := l.start + len(l.text)
+	for _, token := range v.semantic.between(l.start, lineEnd) {
+		start, end := max(token.Start, l.start), min(token.End, lineEnd)
+		if start < end {
+			out.overlay(l.toDisp(start-l.start, false), l.toDisp(end-l.start, false), v.theme.TokenColor(token.Kind))
+		}
+	}
 	for i, sg := range l.segs {
 		switch sg.kind {
 		case segInlay:
@@ -1713,40 +1862,55 @@ func (v *view) colorsOf(l *lineLayout, out *runColors) {
 	}
 }
 
+// colorSpan is displayed bytes a to b, colored c.
+type colorSpan struct {
+	a, b int
+	c    style.Color
+}
+
 // overlay colors displayed bytes a to b c.
 func (cc *runColors) overlay(a, b int, c style.Color) {
-	if a >= b {
+	if a < b {
+		cc.overlayAll([]colorSpan{{a, b, c}})
+	}
+}
+
+// overlayAll colors spans, in order and apart, in one pass over the runs:
+// a long line, as of minified JSON, has thousands of brackets, and a pass
+// for each would take the square of its length.
+func (cc *runColors) overlayAll(spans []colorSpan) {
+	if len(spans) == 0 {
 		return
 	}
-	var ends []int
-	var colors []style.Color
+	ends := make([]int, 0, len(cc.ends)+2*len(spans))
+	colors := make([]style.Color, 0, cap(ends))
 	add := func(e int, c style.Color) {
-		if n := len(ends); n > 0 && ends[n-1] >= e {
+		if n := len(ends); n > 0 && ends[n-1] >= e || e <= 0 {
 			return
 		}
 		ends, colors = append(ends, e), append(colors, c)
 	}
-	prev := 0
+	k, prev := 0, 0
 	for i, e := range cc.ends {
 		col := cc.colors[i]
-		if e <= a || prev >= b {
-			add(e, col)
-		} else {
-			if prev < a {
-				add(a, col)
+		for k < len(spans) && spans[k].a < e {
+			span := spans[k]
+			add(max(span.a, prev), col)
+			add(min(span.b, e), span.c)
+			if span.b > e {
+				break // the rest of it covers the next runs
 			}
-			add(min(e, b), c)
-			if e > b {
-				add(e, col)
-			}
+			k++
 		}
-		prev = e
+		add(e, col)
+		prev = max(prev, e)
 	}
-	if prev < b {
-		if prev < a {
-			add(a, style.Color{})
+	// Spans past the runs color text no run does.
+	for ; k < len(spans); k++ {
+		if span := spans[k]; span.b > prev && span.a < span.b {
+			add(span.a, style.Color{})
+			add(span.b, span.c)
 		}
-		add(b, c)
 	}
 	cc.ends, cc.colors = ends, colors
 }

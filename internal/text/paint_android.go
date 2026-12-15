@@ -101,10 +101,7 @@ func (e *paintEngine) pens(f *Font, text []rune, bounds []int, noKern bool) []fl
 	runeAdv := make([]float32, len(text))
 	u := 0
 	for i, r := range text {
-		n := utf16.RuneLen(r)
-		if n < 1 {
-			n = 1
-		}
+		n := max(utf16.RuneLen(r), 1)
 		for k := 0; k < n && u < len(adv); k++ {
 			runeAdv[i] += float32(adv[u])
 			u++
@@ -184,8 +181,13 @@ func (e *paintEngine) appFamilies() []FontFamily {
 // generic ones.
 func (e *paintEngine) systemFamilies() func() []FontFamily { return nil }
 
+// paintFonts are the fonts the engines registered with the host, whose
+// registry is the process's: a System New makes registers the app's fonts
+// again (takeAppFonts), which the host reads, and keeps, once.
+var paintFonts hostFonts
+
 func (e *paintEngine) register(data []byte, family string) error {
-	name, err := mobile.RegisterFont(data, family)
+	name, err := paintFonts.register(data, family, mobile.RegisterFont)
 	if err != nil {
 		return err
 	}

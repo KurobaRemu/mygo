@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"runtime"
 	"testing"
 	"time"
 
@@ -474,12 +473,11 @@ func TestScaledInlineTransform(t *testing.T) {
 // it rests at each, by a fraction of a pixel a step: not by whole pixels
 // at a few of them, as glyphs fitted to the pixel grid at each size grow
 // where the system's text stack hints them, as on Linux (#2708).
-// DirectWrite draws glyphs at whole pixels per em, even unhinted and
-// under a transform, for fonts that ask for it (Segoe UI's head table):
-// there the stem grows by about 0.75 px each time the size reaches the
-// next whole pixel, so only its final height is checked.
 func TestScaledTextGrowsWithScale(t *testing.T) {
-	steps := runtime.GOOS != "windows"
+	testScaledTextGrowsWithScale(t, func(tt *Tester) *image.RGBA { return tt.Image() })
+}
+
+func testScaledTextGrowsWithScale(t *testing.T, frame func(*Tester) *image.RGBA) {
 	scale := float32(1.02)
 	var canvas Element
 	tt := newScaleTester(func() {
@@ -493,7 +491,7 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 	}, 200, 200, 1)
 	// The most ink in a column: the stem's height, in pixels.
 	stem := func() float64 {
-		img := tt.Image()
+		img := frame(tt)
 		best := 0.0
 		for x := range img.Bounds().Dx() {
 			sum := 0.0
@@ -521,19 +519,22 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 		canvas.Repaint()
 		tt.Frame() // changed: at its bucket
 		h := stem()
-		if d := math.Abs(h - moving); steps && d > 0.4 {
+		if d := math.Abs(h - moving); d > 0.4 {
 			t.Errorf("at %.3f, while scaling, the stem grew %.2f px in a step, from %.2f to %.2f", scale, d, moving, h)
 		}
 		if r := left(); r > float32(math.Exp2(scaleSlack/scaleSteps))*1.0001 || r < float32(math.Exp2(-1.0/scaleSteps))*0.999 {
 			t.Errorf("at %.3f, while scaling, the glyphs are drawn %v times their size, want their bucket's rest", scale, r)
 		}
 		moving = h
-		tt.Frame() // at rest: at the scale itself
+		tt.Frame() // at rest: at the scale itself, its baselines settling
+		for tt.FrameRequested() {
+			tt.Frame()
+		}
 		if ops := glyphOps(tt.scene()); len(ops) != 1 || ops[0].Transform.Set {
 			t.Errorf("at %.3f, at rest, glyphs drawn as %+v, want them on the frame's pixels", scale, ops)
 		}
 		h = stem()
-		if d := math.Abs(h - resting); steps && d > 0.4 {
+		if d := math.Abs(h - resting); d > 0.4 {
 			t.Errorf("at %.3f, at rest, the stem grew %.2f px in a step, from %.2f to %.2f", scale, d, resting, h)
 		}
 		resting = h
@@ -541,5 +542,154 @@ func TestScaledTextGrowsWithScale(t *testing.T) {
 	want := first * float64(scale) / 1.02
 	if math.Abs(resting-want) > 0.4 || math.Abs(moving-want) > 0.4 {
 		t.Errorf("at %.3f, the stem is %.2f px while scaling and %.2f at rest: want %.2f, as %.2f at 1.02", scale, moving, resting, want, first)
+	}
+}
+
+// Android's elastic overscroll stretch is transient: stretching the glyphs
+// already in the atlas on the GPU avoids re-rasterizing every visible glyph
+// at a scaled bucket when a fling hits the end of a scroll view.
+func TestOverscrollStretchKeepsGlyphScale(t *testing.T) {
+	withOverscroll(t, overscrollStretch)
+	var sv Element
+	tt := NewTester(func() {
+		// Transparent root avoids ClearType/LCD subpixel glyphs on Windows
+		// switching from ColorAtlas to MaskAtlas when the stretch transform
+		// starts (overscrollStretch only runs on Android, where text uses
+		// grayscale masks).
+		cur().Root().Style(style.Background(style.Transparent))
+		sv = ScrollView().Style(style.Width(240), style.Height(300)).Children(func() {
+			Column().Children(func() {
+				for i := range 20 {
+					Textf("Row item %d with sample text", i).Style(style.Height(32), style.FontSize(16))
+				}
+			})
+		})
+	}, 240, 300)
+	defer tt.Close()
+	tt.Frame()
+	maskBefore := tt.e.text.MaskAtlas.Version()
+	colorBefore := tt.e.text.ColorAtlas.Version()
+
+	// Pull past the top edge to trigger overscrollStretch.
+	tt.FingerDown(Point{120, 50})
+	tt.Advance(time.Millisecond)
+	tt.FingerMove(Point{120, 60})
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(Point{120, 180})
+	tt.Frame()
+
+	o := tt.e.touch.(*fingers).overOf(sv.id)
+	if o == nil || o.over[1] >= 0 {
+		t.Fatalf("expected overscroll stretch, got %+v", o)
+	}
+	var layerOp *scene.Op
+	for i := range tt.scene().Ops {
+		if op := &tt.scene().Ops[i]; op.Kind == scene.OpImage && op.Image != nil && op.Image.Scene != nil {
+			layerOp = op
+			break
+		}
+	}
+	if layerOp == nil || !layerOp.Transform.Set || layerOp.Transform.D <= 1 {
+		t.Fatalf("expected stretched layer op, got %+v", layerOp)
+	}
+	if ops := glyphOps(layerOp.Image.Scene); len(ops) == 0 {
+		t.Fatalf("expected glyphs inside stretch layer")
+	}
+	if got := tt.e.text.MaskAtlas.Version(); got != maskBefore {
+		t.Errorf("MaskAtlas version advanced from %d to %d during overscroll stretch (glyphs re-rasterized)", maskBefore, got)
+	}
+	if got := tt.e.text.ColorAtlas.Version(); got != colorBefore {
+		t.Errorf("ColorAtlas version advanced from %d to %d during overscroll stretch", colorBefore, got)
+	}
+}
+
+// A zoom inside content stretched past its end keeps its own raster
+// scale: only the stretch is left to the GPU.
+func TestOverscrollStretchKeepsZoomScale(t *testing.T) {
+	withOverscroll(t, overscrollStretch)
+	var sv Element
+	tt := NewTester(func() {
+		// Transparent root avoids ClearType/LCD subpixel glyphs on Windows
+		// switching from ColorAtlas to MaskAtlas when the stretch transform
+		// starts.
+		cur().Root().Style(style.Background(style.Transparent))
+		sv = ScrollView().Style(style.Width(240), style.Height(300)).Children(func() {
+			Column().Children(func() {
+				Box().Style(style.Width(100), style.Height(40), style.Scale(2), style.Origin(0, 0)).Children(func() {
+					Text("Zoomed").Style(style.FontSize(16))
+				})
+				for i := range 20 {
+					Textf("Row item %d", i).Style(style.Height(32), style.FontSize(16))
+				}
+			})
+		})
+	}, 240, 300)
+	defer tt.Close()
+	tt.Frame()
+	mask := tt.e.text.MaskAtlas.Version()
+
+	tt.FingerDown(Point{120, 150})
+	tt.Advance(time.Millisecond)
+	tt.FingerMove(Point{120, 160})
+	tt.Advance(16 * time.Millisecond)
+	tt.FingerMove(Point{120, 280})
+	tt.Frame()
+	if o := tt.e.touch.(*fingers).overOf(sv.id); o == nil || o.over[1] >= 0 {
+		t.Fatalf("expected overscroll stretch, got %+v", o)
+	}
+	if got := tt.e.text.MaskAtlas.Version(); got != mask {
+		t.Errorf("MaskAtlas version advanced from %d to %d: the zoomed text rasterized again under the stretch", mask, got)
+	}
+	ops := glyphOps(tt.scene())
+	if len(ops) == 0 {
+		for _, op := range tt.scene().Ops {
+			if op.Kind == scene.OpImage && op.Image != nil && op.Image.Scene != nil {
+				ops = glyphOps(op.Image.Scene)
+				break
+			}
+		}
+	}
+	if len(ops) == 0 {
+		t.Fatal("no glyphs")
+	}
+	// The zoomed text's glyphs, rasterized at twice the scale, are drawn
+	// at 1:1 across (identity inside the unstretched layer, or A ≈ 1 under
+	// a direct stretch transform).
+	a := float32(1)
+	if ops[0].Transform.Set {
+		a = ops[0].Transform.A
+	}
+	if abs32(a-1) > 0.05 {
+		t.Errorf("the zoomed text's glyphs are scaled by %.3f across under the stretch, want about 1 (rasterized at 2x)", a)
+	}
+}
+
+func BenchmarkOverscrollStretchText(b *testing.B) {
+	prev := overscrollKind
+	overscrollKind = overscrollStretch
+	b.Cleanup(func() { overscrollKind = prev })
+	tt := NewTester(func() {
+		ScrollView().Style(style.Width(360), style.Height(640)).Children(func() {
+			Column().Children(func() {
+				for i := range 30 {
+					Textf("Row item #%02d — sample list entry text", i).Style(style.Height(28), style.FontSize(15))
+				}
+			})
+		})
+	}, 360, 640)
+	defer tt.Close()
+	tt.Frame()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		tt.FingerDown(Point{180, 100})
+		tt.Advance(time.Millisecond)
+		tt.FingerMove(Point{180, 110})
+		tt.Advance(16 * time.Millisecond)
+		tt.FingerMove(Point{180, 160 + float32(i%40)})
+		tt.Frame()
+		tt.FingerUp(Point{180, 160 + float32(i%40)})
+		tt.Advance(500 * time.Millisecond)
+		tt.Frame()
 	}
 }

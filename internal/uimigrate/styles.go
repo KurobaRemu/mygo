@@ -572,8 +572,8 @@ func (m *migration) textRoot(e ast.Expr) bool {
 }
 
 // rootName is the name of what a chain of calls starts with: a function
-// of ui, a function of the package returning an element, or a context's
-// Root; "" when it starts elsewhere.
+// of ui, terminal.View, a function of the package returning an element,
+// or a context's Root; "" when it starts elsewhere.
 func (m *migration) rootName(e ast.Expr) string {
 	for {
 		call, ok := e.(*ast.CallExpr)
@@ -586,6 +586,9 @@ func (m *migration) rootName(e ast.Expr) string {
 		}
 		if m.isUI(fun, "") {
 			return fun.(*ast.SelectorExpr).Sel.Name
+		}
+		if m.isTerminalView(fun) {
+			return "terminal.View"
 		}
 		switch f := fun.(type) {
 		case *ast.Ident:
@@ -702,7 +705,7 @@ func replace(n ast.Node, fn func(ast.Expr) ast.Expr) {
 	replaceValue(reflect.ValueOf(n), fn)
 }
 
-var exprType = reflect.TypeOf((*ast.Expr)(nil)).Elem()
+var exprType = reflect.TypeFor[ast.Expr]()
 
 func replaceValue(v reflect.Value, fn func(ast.Expr) ast.Expr) {
 	switch v.Kind() {

@@ -37,7 +37,10 @@ MYGO_AUTOMATION=/tmp/app.sock ./app
 ```
 
 It listens only when `MYGO_AUTOMATION` names the path of the socket, and
-does nothing otherwise. Builds without the inspector of native UI leave
+does nothing otherwise. It starts listening once the app is ready
+(`App.WhenReady`), so a process that never runs the app, or `main`'s own
+checks before `App.Run`, leave no socket behind; windows opened before
+that are still reached. Builds without the inspector of native UI leave
 it out, as they do the inspector: `go build -tags mygo_noinspector` and
 the release builds of `mygo build`, unless `-debug` or
 `MYGO_INSPECTOR=1` keeps the inspector. Such a build that
@@ -248,7 +251,7 @@ in order:
 | `text` | `text`: text typed, or committed by an input method |
 
 `button` is `left` (the default), `right` or `middle`; `clicks` counts
-the presses of a double or triple click; `mods` lists `shift`, `ctrl`,
+the presses of a double or triple click, up to 8; `mods` lists `shift`, `ctrl`,
 `alt`, `super` and `cmdOrCtrl`. A key event types no text: send the text
 with a `text` event, as backends send both for a key that types.
 

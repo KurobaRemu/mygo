@@ -86,7 +86,9 @@ type WindowOptions struct {
 	// Position, when set, is where the top-left corner goes, taken as
 	// given even at 0, 0: the window is not centered, and X and Y are
 	// ignored. Nil keeps the rule of X and Y.
-	Position            *Point
+	Position *Point
+	// MinWidth, MinHeight, MaxWidth and MaxHeight limit the window's size,
+	// or the page area's with UseContentSize; 0 means no limit.
 	MinWidth, MinHeight int
 	MaxWidth, MaxHeight int
 	// FitContent sizes the page area to its page's content, and follows
@@ -929,6 +931,32 @@ func FocusedWindow() *Window {
 	return windows.focused
 }
 
+// CurrentWindow returns the window whose native UI (WindowOptions.Content)
+// is running: the window whose view is being made, or whose event handler,
+// effect, timer, posted function or frame runs, as ui.Current finds its
+// context; a flyout's own window in a flyout. It is how a view, or a
+// component deep in one, finds the window it is in, to parent a dialog to
+// it or close it, whether or not the window is focused:
+//
+//	ui.Button("Close").OnClick(func() { mygo.CurrentWindow().Close() })
+//
+// Outside those, as on another goroutine or in a web page's bound methods,
+// it returns nil: a goroutine takes the window before it starts.
+func CurrentWindow() *Window {
+	if !isMainThread() {
+		return nil
+	}
+	current := surface.Current
+	if current == nil {
+		return nil
+	}
+	if conn := current(); conn != nil {
+		w, _ := conn.Window.(*Window)
+		return w
+	}
+	return nil
+}
+
 // WindowByID returns the window with the given id, or nil.
 func WindowByID(id int) *Window {
 	windows.Lock()
@@ -1346,14 +1374,17 @@ func (w *Window) Position() (x, y int) {
 	return b.X, b.Y
 }
 
-// SetMinimumSize limits how small the window can be resized; 0 means no
-// limit.
+// SetMinimumSize limits how small the window can be resized, or its page
+// area with WindowOptions.UseContentSize; 0 means no limit. A window
+// smaller than that grows to it, its top-left corner staying put, unless
+// it is minimized, maximized or in full screen.
 func (w *Window) SetMinimumSize(width, height int) {
 	w.do(func(n platform.Window) { n.SetMinimumSize(platform.Size{Width: width, Height: height}) })
 }
 
-// SetMaximumSize limits how large the window can be resized; 0 means no
-// limit.
+// SetMaximumSize limits how large the window can be resized, as
+// SetMinimumSize does; 0 means no limit. A window larger than that shrinks
+// to it.
 func (w *Window) SetMaximumSize(width, height int) {
 	w.do(func(n platform.Window) { n.SetMaximumSize(platform.Size{Width: width, Height: height}) })
 }
@@ -1905,6 +1936,20 @@ func (p *Page) SetUserAgent(ua string) { p.w.page(func(n platform.Window) { n.Se
 // UserAgent returns the user agent of the page.
 func (p *Page) UserAgent() string { return pageGet(p.w, platform.Window.UserAgent) }
 
+// NativeHandle returns the native web view showing the page: WKWebView*
+// on macOS, WebKitWebView* on Linux and ICoreWebView2* on Windows; 0 for
+// a window showing native UI, after the window closed, on phones and in
+// browsers. It reaches what MyGo doesn't wrap, as WebView2's
+// CallDevToolsProtocolMethod. The object stays MyGo's: use it on the main
+// thread (RunOnMain), don't release it, and don't keep it past the
+// window's close.
+func (p *Page) NativeHandle() uintptr {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return 0 // the host's web view, which Go code can't reach
+	}
+	return pageGet(p.w, platform.Window.WebViewHandle)
+}
+
 // ProcessID returns the ID of the operating system's process that runs
 // the page, 0 when it is unknown: before the web view started one, after
 // the window closed, for a window showing native UI, and on Linux. Which
@@ -2150,9 +2195,9 @@ func (w *Window) removeCancel(id int64, token string) {
 	defer w.mu.Unlock()
 	c, ok := w.cancels[id]
 	if !ok || c.token != token {
-		// The page reloaded or navigated while the call ran, or gave the
-		// call up: the call is of no page's business now, and the id may
-		// be the one of a call of the page that loaded since.
+		// The page reloaded or navigated while the call ran: the call is
+		// of no page's business now, and the id may be the one of a call
+		// of the page that loaded since.
 		return
 	}
 	delete(w.canceledEarly, id)
@@ -2189,10 +2234,13 @@ func (w *Window) cancelCall(id int64, token string) {
 	if c.token != token {
 		return // another page's call
 	}
-	delete(w.cancels, id)
 	if c.cancel == nil {
-		return // the call ran and is over: there is nothing left to cancel
+		return // the call ran and is over: keep its tombstone for the next late cancel
 	}
+	// The call is given up but may still run: a cancel sent again, as a
+	// redelivered batch does, finds it given up, and removeCancel
+	// remembers it as run when it ends.
+	w.cancels[id] = pageCancel{token: token}
 	c.cancel()
 }
 
@@ -2615,7 +2663,9 @@ func (h *windowHandler) NewWindow(req platform.NewWindowRequest) platform.Window
 			return nil
 		}
 		if u, err := url.Parse(req.URL); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-			go Shell.OpenExternal(req.URL)
+			// Pass only the URL to the goroutine. Capturing Shell here
+			// keeps its entire method table in every app.
+			go func(url string) { Shell.OpenExternal(url) }(req.URL)
 		}
 		return nil
 	}

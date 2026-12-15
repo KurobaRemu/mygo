@@ -89,6 +89,17 @@ ui.Box().
 
 最内层匹配且已启用的目标接收放下的数据。至少有一种声明的格式必须匹配，源和目标也必须共有一种操作。悬停时只声明格式，不读取字节。接受的表示在放下时复制；得到的 `transfer.Data` 可以安全保留，并在原生会话结束后从 goroutine 读取。
 
+从其他应用拖来的文件在放下之前也会提供它们的路径，即 `OnDataDragOver` 收到的 offer 中的 `Files`，因此放置区域可以根据文件名或扩展名显示将如何处理它们，而无需读取文件。macOS 和 Windows 提供磁盘上文件的路径；在 Linux 上、在浏览器中、对于尚未写出的承诺文件，以及对于来自本应用的拖拽（其数据在放下前不会被读取），`Files` 为 nil：
+
+```go
+ui.Box().
+	OnDataDragOver(func(offer transfer.Offer, in bool) {
+		images := in && len(offer.Files) > 0 && allImages(offer.Files)
+		hint.Set(images)
+	}).
+	OnDataDrop(transfer.DropOptions{Formats: []transfer.Format{transfer.FileList}}, importFiles)
+```
+
 ### 表示和惰性提供者
 
 一个条目可以为同一内容提供多种替代表示。自定义格式使用 MIME 名称和显式编码，例如 JSON：

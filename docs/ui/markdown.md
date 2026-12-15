@@ -99,6 +99,17 @@ tokens arrive when the user is already at the bottom. See
 [`examples/markdown-chat`](../../examples/markdown-chat) for a complete
 streaming chat example.
 
+### Line breaks
+
+CommonMark reads a single newline within a paragraph as a space, so the
+lines of a message written as a list of short lines run together.
+`Options.PreserveLineBreaks` shows them as the line breaks they are, as
+the chat apps show them: a paragraph's lines keep their own lines, in
+the lists and quotes of the document alike, and the text copied keeps
+them. The Markdown copied keeps them as hard breaks, so that what is
+pasted elsewhere shows them too. The source of the document is
+untouched.
+
 ## Selecting and copying
 
 A view's text is one selection across its blocks, as in a browser. Copy
@@ -137,6 +148,23 @@ msg = ui.Column().Selectable().CopyData(markdown.CopyData).
 		markdown.Stream(reply, done, &markdown.Options{ShareSelection: true})
 		toolCalls()
 	})
+```
+
+### Finding in a view
+
+`HighlightText` marks what a [`ui.TextHighlight`](find-bar.md#finding-in-texts)
+finds in what the view shows, not in its source: in paragraphs, headings,
+lists, quotes, tables and code blocks alike, under the glyphs, leaving the
+source and what Copy and Copy as Markdown copy as they are. It follows a
+reply as it streams in. With `ui.FindBar`, it is a find in the document:
+
+```go
+found := &ui.TextHighlight{
+	Terms:   func() []string { return []string{query.Get()} },
+	Current: func() int { return match.Get() },
+}
+ui.FindBar(finding, query, found.Count, match)
+markdown.View(doc, nil).HighlightText(found)
 ```
 
 ## Links, mentions, and images
@@ -282,6 +310,16 @@ up to the width of the view, keeping their shape as they shrink:
 opts.LoadImage = markdown.FileImages(filepath.Dir(docPath))
 ```
 
+An app that fetches and decodes images itself, with its own authorization,
+size limits or cache, gives them with `SetImage`. Views sharing the options
+show one at once, with or without `LoadImage`; views already showing or
+waiting for that image show it next, and a load still running doesn't
+replace it. A nil image forgets it, so views made after load it again:
+
+```go
+opts.SetImage("https://example.com/chart.png", ui.NewBitmap(decoded))
+```
+
 ## Task lists
 
 Task list items (`- [ ]` and `- [x]`) show check boxes. Without `OnTask`, they
@@ -333,6 +371,19 @@ opts.CodeBlock = func(b *markdown.CodeBlockView) {
 		b.Body()       // highlighted, selectable code
 		b.CopyButton() // copy button
 	})
+}
+```
+
+Code is indented with tabs of four columns, as in editors; a hook sets
+`b.TabSize` before it makes the block for other stops, as for a
+language written with two:
+
+```go
+opts.CodeBlock = func(b *markdown.CodeBlockView) {
+	if b.Language == "js" {
+		b.TabSize = 2
+	}
+	markdown.DefaultCodeBlock(b)
 }
 ```
 
@@ -441,7 +492,9 @@ A `Theme` configures fonts and line heights (`Font`, `FontSize`, `LineHeight`,
 `CodeFont`, `CodeLineHeight`), colors (`Text`, `Muted`, `Link`, `Strong`,
 `Code`, `CodeBackground`, `Rule`, `Mark`, `Checkbox`), weights
 (`StrongWeight`, `LinkWeight`), code sizes (`CodeSize`, `InlineCodeSize`),
-spacing (`BlockSpacing`, `ItemSpacing`, `ListIndent`), headings (`Headings`),
+the room between a code span's background and the text beside it
+(`InlineCodeMargin`, 0.125em by default, none beside a space or at a
+line's ends, negative for none at all), spacing (`BlockSpacing`, `ItemSpacing`, `ListIndent`), headings (`Headings`),
 block quotes and GitHub alerts (`QuoteBar`, `QuoteText`, `QuoteBarWidth`,
 `Alerts`), code blocks (`CodeBlockBackground`, `CodeBlockBorder`,
 `CodeBlockRadius`, `CodeBlockPadding`, `CodeColors` /

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/internal/platform"
@@ -28,7 +29,7 @@ var ErrNoReply = errors.New("fake: no reply")
 // Backend is a fake platform backend.
 type Backend struct {
 	h      platform.AppHandler
-	mainID uint64
+	mainID atomic.Uint64 // set by Init, read from any goroutine
 	signal chan struct{}
 	wake   chan struct{}
 	quit   chan struct{}
@@ -160,6 +161,10 @@ type Backend struct {
 	OnOpenDialog func(opts *platform.OpenDialogOptions) []string
 	OnSaveDialog func(opts *platform.SaveDialogOptions) string
 	OnMessageBox func(opts *platform.MessageBoxOptions) platform.MessageBoxResult
+	// DialogParent is the window the dialog is attached to, nil for none,
+	// while OnOpenDialog, OnSaveDialog or OnMessageBox runs. Main
+	// thread only.
+	DialogParent platform.Window
 	// NotificationSenders is what NotificationSendersSupported reports.
 	NotificationSenders bool
 	// NotificationError, when set, is what showing a notification fails
@@ -180,9 +185,12 @@ type Backend struct {
 	// StartButtons and EndButtons are the desktop's window buttons that
 	// WindowButtons reports, as Linux's button layout gives them.
 	StartButtons, EndButtons []string
-	// notifications are the notifications shown and not yet removed, by
-	// id.
-	notifications map[string]*platform.Notification
+	// notifications are the notifications shown and not yet removed, in
+	// the order they were shown, the last one with an ID replacing the
+	// one before.
+	notifications []*platform.Notification
+	// badge is the text SetBadge showed last.
+	badge string
 	// secretError, when set, is what every Secrets call fails with.
 	secretError error
 	// secrets holds the stored secrets by service and account.
@@ -212,7 +220,7 @@ func (b *Backend) Name() string { return "fake" }
 
 func (b *Backend) Init(h platform.AppHandler, _ platform.AppOptions) error {
 	b.h = h
-	b.mainID = goroutineID()
+	b.mainID.Store(goroutineID())
 	return nil
 }
 
@@ -245,9 +253,12 @@ func (b *Backend) Quit() {
 // does, as a real backend knows its main thread from the start: until
 // then every goroutine passes for it, and a call made off it before Run
 // can't be told from one made on it.
-func (b *Backend) ClaimMainThread() { b.mainID = goroutineID() }
+func (b *Backend) ClaimMainThread() { b.mainID.Store(goroutineID()) }
 
-func (b *Backend) IsMainThread() bool { return b.mainID == 0 || goroutineID() == b.mainID }
+func (b *Backend) IsMainThread() bool {
+	id := b.mainID.Load()
+	return id == 0 || goroutineID() == id
+}
 
 func (b *Backend) Signal() {
 	select {
@@ -424,7 +435,7 @@ func (b *Backend) Applications() ([]platform.Application, error) {
 }
 
 func (b *Backend) NewTray(_ string, h platform.TrayHandler) (platform.Tray, error) {
-	t := &tray{b: b, h: h}
+	t := &tray{b: b, h: h, visible: true}
 	b.mu.Lock()
 	b.trays = append(b.trays, t)
 	b.trayOrder = append(b.trayOrder, t)
@@ -548,12 +559,9 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 		done(err)
 		return
 	}
-	if b.notifications == nil {
-		b.notifications = map[string]*platform.Notification{}
-	}
 	// A copy, as a real backend keeps its own.
 	c := *n
-	b.notifications[n.ID] = &c
+	b.notifications = append(b.removeNotification(n.ID), &c)
 	b.mu.Unlock()
 	done(nil)
 }
@@ -561,13 +569,19 @@ func (b *Backend) ShowNotification(n *platform.Notification, done func(error)) {
 func (b *Backend) RemoveNotification(id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.notifications, id)
+	b.notifications = b.removeNotification(id)
+}
+
+// removeNotification returns the notifications without the one with id.
+// b.mu is held.
+func (b *Backend) removeNotification(id string) []*platform.Notification {
+	return slices.DeleteFunc(b.notifications, func(n *platform.Notification) bool { return n.ID == id })
 }
 
 func (b *Backend) RemoveAllNotifications() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	clear(b.notifications)
+	b.notifications = nil
 }
 
 // Delivered adds a notification the platform still shows from an earlier
@@ -576,22 +590,22 @@ func (b *Backend) Delivered(n *platform.Notification) {
 	b.ShowNotification(n, func(error) {})
 }
 
-// Notifications returns the notifications shown and not yet removed.
+// Notifications returns the notifications shown and not yet removed, in
+// the order they were shown.
 func (b *Backend) Notifications() []*platform.Notification {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make([]*platform.Notification, 0, len(b.notifications))
-	for _, n := range b.notifications {
-		out = append(out, n)
-	}
-	return out
+	return slices.Clone(b.notifications)
 }
 
 // Notification returns the notification with an id, or nil.
 func (b *Backend) Notification(id string) *platform.Notification {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.notifications[id]
+	if i := slices.IndexFunc(b.notifications, func(n *platform.Notification) bool { return n.ID == id }); i >= 0 {
+		return b.notifications[i]
+	}
+	return nil
 }
 
 // ClickNotification reports a click on a notification, as the platform
@@ -627,10 +641,12 @@ type Window struct {
 	zoom        float64
 	closed      bool
 	devtools    bool
-	pid         int  // SetProcessID
-	gpuPID      int  // SetGPUProcessID
-	audible     bool // SetAudible
-	muted       bool // SetAudioMuted
+	pid         int                   // SetProcessID
+	gpuPID      int                   // SetGPUProcessID
+	audible     bool                  // SetAudible
+	muted       bool                  // SetAudioMuted
+	memory      platform.MemoryTarget // SetMemoryTarget
+	suspended   bool                  // Suspend, until Resume or Show
 	// capture is the page's capture of each kind (SetCapture).
 	capture [platform.CaptureDisplay + 1]platform.CaptureState
 	pip     bool // TogglePictureInPicture
@@ -828,11 +844,17 @@ func (w *Window) focusable() bool {
 func (w *Window) Show() {
 	w.mu.Lock()
 	w.visible = true
+	w.suspended = false // a page wakes as it shows
 	w.focused = w.focused || w.focusable()
 	w.mu.Unlock()
 	w.framesOnShow()
 }
-func (w *Window) ShowInactive() { w.mu.Lock(); w.visible = true; w.mu.Unlock(); w.framesOnShow() }
+func (w *Window) ShowInactive() {
+	w.mu.Lock()
+	w.visible, w.suspended = true, false
+	w.mu.Unlock()
+	w.framesOnShow()
+}
 
 // framesOnShow draws the frame the content asked for with FramesOnShow.
 func (w *Window) framesOnShow() {
@@ -964,6 +986,38 @@ func (w *Window) ControlDownload(url, path string, action platform.DownloadActio
 	w.mu.Unlock()
 	return nil
 }
+
+// SetMemoryTarget records the target, which MemoryTarget returns.
+func (w *Window) SetMemoryTarget(t platform.MemoryTarget) { w.mu.Lock(); w.memory = t; w.mu.Unlock() }
+
+// MemoryTarget returns what SetMemoryTarget set last.
+func (w *Window) MemoryTarget() platform.MemoryTarget {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.memory
+}
+
+// ErrPageShows is Suspend's error for a page whose window is visible.
+var ErrPageShows = errors.New("fake: the page shows")
+
+// Suspend suspends the page of a window not visible, as WebView2 suspends
+// an invisible web view only; Show and Resume wake it.
+func (w *Window) Suspend(cb func(error)) {
+	w.mu.Lock()
+	visible := w.visible
+	if !visible {
+		w.suspended = true
+	}
+	w.mu.Unlock()
+	if visible {
+		cb(ErrPageShows)
+		return
+	}
+	cb(nil)
+}
+
+func (w *Window) Resume()           { w.mu.Lock(); w.suspended = false; w.mu.Unlock() }
+func (w *Window) IsSuspended() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.suspended }
 
 // TogglePictureInPicture moves the page's video into picture in picture
 // or back, as a page with a video it can move.
@@ -1139,8 +1193,8 @@ func (app) Hide()                                     {}
 func (app) Unhide()                                   {}
 func (app) IsHidden() bool                            { return false }
 func (a app) IsActive() bool                          { return a.b.Active }
-func (app) SetBadge(string)                           {}
-func (app) Badge() string                             { return "" }
+func (a app) SetBadge(text string)                    { a.b.mu.Lock(); a.b.badge = text; a.b.mu.Unlock() }
+func (a app) Badge() string                           { a.b.mu.Lock(); defer a.b.mu.Unlock(); return a.b.badge }
 func (app) Bounce(bool) int                           { return 0 }
 func (app) CancelBounce(int)                          {}
 func (app) SetDockIcon([]byte) error                  { return nil }
@@ -1256,26 +1310,35 @@ func (a app) SetJumpList(list platform.JumpList) error {
 
 type dialogs struct{ b *Backend }
 
-func (d dialogs) ShowOpenDialog(_ platform.Window, o *platform.OpenDialogOptions, cb func([]string, error)) {
+func (d dialogs) ShowOpenDialog(parent platform.Window, o *platform.OpenDialogOptions, cb func([]string, error)) {
 	if f := d.b.OnOpenDialog; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() []string { return f(o) }), nil)
 		return
 	}
 	cb(d.b.OpenResult, nil)
 }
-func (d dialogs) ShowSaveDialog(_ platform.Window, o *platform.SaveDialogOptions, cb func(string, error)) {
+func (d dialogs) ShowSaveDialog(parent platform.Window, o *platform.SaveDialogOptions, cb func(string, error)) {
 	if f := d.b.OnSaveDialog; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() string { return f(o) }), nil)
 		return
 	}
 	cb(d.b.SaveResult, nil)
 }
-func (d dialogs) ShowMessageBox(_ platform.Window, o *platform.MessageBoxOptions, cb func(platform.MessageBoxResult, error)) {
+func (d dialogs) ShowMessageBox(parent platform.Window, o *platform.MessageBoxOptions, cb func(platform.MessageBoxResult, error)) {
 	if f := d.b.OnMessageBox; f != nil {
-		cb(f(o), nil)
+		cb(answer(d.b, parent, func() platform.MessageBoxResult { return f(o) }), nil)
 		return
 	}
 	cb(d.b.MessageResult, nil)
+}
+
+// answer returns what a dialog's handler answers, with DialogParent set
+// to the dialog's window while it runs.
+func answer[T any](b *Backend, parent platform.Window, f func() T) T {
+	prev := b.DialogParent
+	b.DialogParent = parent
+	defer func() { b.DialogParent = prev }()
+	return f()
 }
 
 type clipboard struct{ b *Backend }
@@ -1380,9 +1443,22 @@ func (shell) OpenExternal(url string) error {
 	OpenedExternal = append(OpenedExternal, url)
 	return nil
 }
-func (shell) OpenPath(string) error   { return nil }
-func (shell) ShowItemInFolder(string) {}
-func (shell) Beep()                   {}
+func (shell) OpenPath(string) error { return nil }
+func (shell) Beep()                 {}
+
+// Revealed records requests to select an item in the file manager.
+// RevealError is the error the file manager reports. Main thread only.
+var Revealed []string
+var RevealError error
+
+func (shell) ShowItemInFolder(path string) {
+	Revealed = append(Revealed, path)
+}
+
+func (s shell) RevealItem(path string, done func(error)) {
+	s.ShowItemInFolder(path)
+	done(RevealError)
+}
 
 // Trashed are the paths TrashItem was given.
 var Trashed []string
@@ -1406,11 +1482,25 @@ func (shell) PreviewItem(path string) error {
 	return nil
 }
 
-// Opened are the paths OpenApplication was given.
-var Opened []string
+// Launches records both desktop activation and requests for a new process.
+// Main thread only.
+var Launches []Launch
+
+type Launch struct {
+	Path       string
+	Options    platform.LaunchOptions
+	NewProcess bool
+}
 
 func (shell) OpenApplication(path string) error {
-	Opened = append(Opened, path)
+	Launches = append(Launches, Launch{Path: path})
+	return nil
+}
+
+func (shell) LaunchExecutable(path string, options platform.LaunchOptions) error {
+	options.Args = slices.Clone(options.Args)
+	options.Env = slices.Clone(options.Env)
+	Launches = append(Launches, Launch{Path: path, Options: options, NewProcess: true})
 	return nil
 }
 
@@ -1624,15 +1714,21 @@ type tray struct {
 	b *Backend
 	h platform.TrayHandler
 	// What the icon was told, in the order of the calls.
-	id              string
-	image           []byte
-	imageIsTemplate bool
-	title           string
-	toolTip         string
-	menu            *platform.Menu
-	activatable     bool
-	popUps          int
-	destroyed       bool
+	id                 string
+	image              []byte
+	imageIsTemplate    bool
+	imageWidth         int
+	imageHeight        int
+	accessibilityLabel string
+	fileDropEnabled    bool
+	title              string
+	toolTip            string
+	menu               *platform.Menu
+	activatable        bool
+	removable          bool
+	visible            bool
+	popUps             int
+	destroyed          bool
 }
 
 func (t *tray) Dark() bool {
@@ -1646,6 +1742,28 @@ func (t *tray) SetID(id string) {
 	defer t.b.mu.Unlock()
 	t.id = id
 	t.b.trayIDs = append(t.b.trayIDs, id)
+}
+func (t *tray) SetRemovable(on bool) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.removable = on
+}
+func (t *tray) Visible() bool {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	return t.visible && !t.destroyed
+}
+func (t *tray) SetVisible(visible bool) {
+	t.b.mu.Lock()
+	changed := t.visible != visible && !t.destroyed
+	if !t.destroyed {
+		t.visible = visible
+	}
+	h := t.h
+	t.b.mu.Unlock()
+	if changed && h != nil {
+		h.VisibleChanged(visible)
+	}
 }
 func (t *tray) SetTitleMonospaced(on bool) {
 	if on {
@@ -1661,8 +1779,27 @@ func (t *tray) SetImage(png []byte, template bool) error {
 	if t.b.TrayImageError != nil {
 		return t.b.TrayImageError
 	}
-	t.image, t.imageIsTemplate = png, template
+	t.image, t.imageIsTemplate, t.imageWidth, t.imageHeight = png, template, 0, 0
 	return nil
+}
+func (t *tray) SetImageSize(png []byte, template bool, width, height int) error {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	if t.b.TrayImageError != nil {
+		return t.b.TrayImageError
+	}
+	t.image, t.imageIsTemplate, t.imageWidth, t.imageHeight = png, template, width, height
+	return nil
+}
+func (t *tray) SetAccessibilityLabel(label string) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.accessibilityLabel = label
+}
+func (t *tray) SetFileDropEnabled(enabled bool) {
+	t.b.mu.Lock()
+	defer t.b.mu.Unlock()
+	t.fileDropEnabled = enabled
 }
 func (t *tray) SetTitle(title string) {
 	t.b.mu.Lock()
@@ -1701,15 +1838,21 @@ func (t *tray) Destroy() {
 
 // TrayState is what a fake tray icon was told.
 type TrayState struct {
-	ID              string
-	Image           []byte
-	ImageIsTemplate bool
-	Title           string
-	ToolTip         string
-	Menu            *platform.Menu
-	Activatable     bool
-	PopUps          int
-	Destroyed       bool
+	ID                 string
+	Image              []byte
+	ImageIsTemplate    bool
+	ImageWidth         int
+	ImageHeight        int
+	AccessibilityLabel string
+	FileDropEnabled    bool
+	Title              string
+	ToolTip            string
+	Menu               *platform.Menu
+	Activatable        bool
+	Removable          bool
+	Visible            bool
+	PopUps             int
+	Destroyed          bool
 }
 
 // TrayStates returns what each tray icon was told, in the order they
@@ -1721,11 +1864,29 @@ func (b *Backend) TrayStates() []TrayState {
 	for i, t := range b.trayOrder {
 		states[i] = TrayState{
 			ID: t.id, Image: t.image, ImageIsTemplate: t.imageIsTemplate,
+			ImageWidth: t.imageWidth, ImageHeight: t.imageHeight,
+			AccessibilityLabel: t.accessibilityLabel, FileDropEnabled: t.fileDropEnabled,
 			Title: t.title, ToolTip: t.toolTip, Menu: t.menu,
-			Activatable: t.activatable, PopUps: t.popUps, Destroyed: t.destroyed,
+			Activatable: t.activatable, Removable: t.removable,
+			Visible: t.visible && !t.destroyed, PopUps: t.popUps, Destroyed: t.destroyed,
 		}
 	}
 	return states
+}
+
+// SetTrayVisible simulates the system hiding or showing the i-th tray icon
+// (for example, when the user ⌘-drags a removable icon out of the macOS menu
+// bar), and tells the icon's listeners.
+func (b *Backend) SetTrayVisible(i int, visible bool) {
+	b.mu.Lock()
+	var t *tray
+	if i >= 0 && i < len(b.trayOrder) {
+		t = b.trayOrder[i]
+	}
+	b.mu.Unlock()
+	if t != nil {
+		t.SetVisible(visible)
+	}
 }
 
 // ClickTray simulates the user clicking the i-th tray icon made, and
@@ -1751,6 +1912,30 @@ func (b *Backend) RightClickTray(i int) {
 	b.mu.Unlock()
 	if h != nil {
 		h.RightClicked()
+	}
+}
+
+func (b *Backend) DragFilesOverTray(i int, over bool) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) && b.trayOrder[i].fileDropEnabled {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.FileDragOver(over)
+	}
+}
+
+func (b *Backend) DropFilesOnTray(i int, paths []string) {
+	b.mu.Lock()
+	var h platform.TrayHandler
+	if i >= 0 && i < len(b.trayOrder) && b.trayOrder[i].fileDropEnabled {
+		h = b.trayOrder[i].h
+	}
+	b.mu.Unlock()
+	if h != nil {
+		h.FilesDropped(paths)
 	}
 }
 
@@ -1861,7 +2046,7 @@ func (s *Surface) PresentPixels(pix []byte, stride, width, height int) {
 	s.frames++
 	s.pixW, s.pixH = width, height
 	s.pixels = make([]byte, 4*width*height)
-	for y := 0; y < height; y++ {
+	for y := range height {
 		copy(s.pixels[y*4*width:(y+1)*4*width], pix[y*stride:])
 	}
 }

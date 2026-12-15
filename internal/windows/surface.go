@@ -34,6 +34,9 @@ var (
 	procSetDIBitsToDevice     = gdi32.NewProc("SetDIBitsToDevice")
 	procImmGetContext         = imm32.NewProc("ImmGetContext")
 	procImmReleaseContext     = imm32.NewProc("ImmReleaseContext")
+	procImmGetConversion      = imm32.NewProc("ImmGetConversionStatus")
+	procImmSetConversion      = imm32.NewProc("ImmSetConversionStatus")
+	procSetInputScope         = systemDLL("msctf.dll").NewProc("SetInputScope")
 	procImmGetCompositionStrW = imm32.NewProc("ImmGetCompositionStringW")
 	procImmSetCompositionWnd  = imm32.NewProc("ImmSetCompositionWindow")
 	procImmSetCandidateWindow = imm32.NewProc("ImmSetCandidateWindow")
@@ -87,6 +90,8 @@ const (
 	cfsPoint             = 0x0002
 	cfsExclude           = 0x0080
 	iaceDefault          = 0x0010
+	imeCModeNative       = 0x0001
+	imeCModeFullShape    = 0x0008
 	imnCloseCandidate    = 0x0004
 	imnOpenCandidate     = 0x0005
 	niCompositionStr     = 0x0015
@@ -136,8 +141,13 @@ type surface struct {
 	now      bool
 	tracking bool
 	buttons  int
-	// pressure is the last WM_POINTER message's (mouseDevice).
-	pressure   float64
+	// sample is the last WM_POINTER input the content heard of, which the
+	// mouse messages Windows makes of it carry (mouseSample), and pen the
+	// pen's to send (penMessage). penHistory is the memory
+	// readPenHistory reads into.
+	sample     pointerSample
+	pen        []penStep
+	penHistory []pointerPenInfo
 	clicks     platform.ClickCounter
 	cursor     platform.Cursor
 	high       uint16 // a high surrogate of WM_CHAR waiting for its pair
@@ -146,9 +156,12 @@ type surface struct {
 	input      platform.TextInputState
 	candidates uint32 // the bit set of open candidate lists
 
-	// pointerAt is where on the screen the last WM_POINTER message's
-	// pointer was, in pixels (pointerMessage).
-	pointerAt point
+	// The default input context is shared by the thread's windows: imeASCII
+	// says an ASCII field changed its conversion mode, and imeConversion is
+	// the user's mode to put back before the focus leaves.
+	imeConversion uint32
+	imeASCII      bool
+
 	// touch follows the fingers on the surface (fingerMessage).
 	touch platform.TouchGesture
 	// canceledUp tells that the system took the press of the pen or the
@@ -167,6 +180,13 @@ type surface struct {
 	// menuRan tells that the key down ran a menu item (menuShortcut): its
 	// character goes nowhere.
 	menuRan bool
+	// acted tells that a handler of the content acted on the key down, as
+	// an editor's Ctrl+Space opening its completions (SurfaceEvent's
+	// Handled): the characters TranslateMessage made of it type nothing,
+	// as AppKit's views keep the keys they handle from
+	// interpretKeyEvents: and a browser drops the keypress of a keydown
+	// whose default was prevented.
+	acted bool
 	// held are the keys the content got pressed and not yet released,
 	// whose releases a menu's loop or an input method may take (liftKeys).
 	held platform.HeldKeys
@@ -197,11 +217,17 @@ type surface struct {
 	// (drawHidden). revealing tells that the window, cloaked, waits for
 	// DWM to compose the first frame that showed in it (reveal).
 	drawn, cloaked, hiddenFrame, revealing bool
+	// out is what SurfaceHidden and SurfaceShown last told of the window
+	// (Occluded): out of sight or not (tellOcclusion).
+	out bool
 	// hiddenPix is the last frame drawn in memory while the window was hidden,
 	// which GDI drew nowhere, to paint into the window as it shows
-	// (showDrawn); nil once a frame drew into the window, or the GPU
+	// (paintHidden); nil once a frame drew into the window, or the GPU
 	// renderer draws.
 	hiddenPix *heldFrame
+	// showedCloaked tells that the window was cloaked as it last showed,
+	// which keeps DWM from playing its open animation (tests read it).
+	showedCloaked bool
 
 	// bg is the content's background (SetBackground), and bgBrush a brush
 	// of it while it is opaque, which fills what the window shows beyond
@@ -310,8 +336,10 @@ func (s *surface) RequestFrame() {
 
 // unpainted reports whether no WM_PAINT draws the window's next frame: a
 // window minimized gets none, nor does one hidden before its first frame.
+// One hidden since gets none either, and draws none until it shows: the
+// content holds its frames meanwhile (Occluded).
 func (s *surface) unpainted() bool {
-	return s.Occluded() || !s.drawn && !s.w.IsVisible()
+	return s.w.state == sizeMinimized || !s.drawn && !s.w.IsVisible()
 }
 
 // The window of native UI is cloaked, which keeps it out of sight though
@@ -328,6 +356,12 @@ func (s *surface) unpainted() bool {
 const (
 	dwmwaCloak   = 13 // DWMWA_CLOAK
 	timerUncloak = 3  // the surface's timer that shows a window still cloaked
+	// timerIMEASCII starts a focused ASCII field in alphanumeric mode.
+	timerIMEASCII    = 6
+	userTimerMinimum = 10 // USER_TIMER_MINIMUM, in milliseconds
+
+	isDefault               = 0  // IS_DEFAULT
+	isAlphanumericHalfWidth = 40 // IS_ALPHANUMERIC_HALFWIDTH
 )
 
 var uncloakAfter = time.Second
@@ -356,6 +390,7 @@ func (s *surface) uncloak() {
 // showing tells that Windows is about to show the window: while it is
 // cloaked, the timer that shows it should no frame show in it starts.
 func (s *surface) showing() {
+	s.showedCloaked = s.cloaked
 	if s.cloaked {
 		procSetTimer.Call(s.hwnd, timerUncloak, uintptr(uncloakAfter/time.Millisecond), 0)
 	}
@@ -434,37 +469,57 @@ var awaitComposition = func() {
 
 // showDrawn readies the window, cloaked and hidden though its first frame
 // was drawn, to show that frame as Windows shows it, and returns what to do
-// once it is shown. A frame of the GPU renderer is in the swap chain,
-// which shows as the window does: uncloaked now, the window shows at once,
-// over its own pixels, which hold the content's background once it shows
-// (fillUnder). A frame drawn in memory, as the first may be while the GPU
-// renderer's device is made off the main thread (ui's prepareGPU), went
-// nowhere, as GDI draws nothing in a hidden window: the window would show
-// its pixels as Windows made them, white, until the next WM_PAINT drew a
-// frame (#3232). That window stays cloaked as it shows, the frame is
-// painted into it (hiddenPix), and it shows once it holds the frame.
+// once it is shown. The window uncloaks before it shows, as DWM plays its
+// open animation only for a window that is not cloaked as it shows: one
+// uncloaked later pops in (#3634). A frame of the GPU renderer is in the
+// swap chain, which shows as the window does, over its own pixels, which
+// hold the content's background once it shows (fillUnder). A frame drawn
+// in memory, as the first may be while the GPU renderer's device is made
+// off the main thread (ui's prepareGPU), went nowhere, as GDI draws
+// nothing in a hidden window: the window would show its pixels as Windows
+// made them, white, until the next WM_PAINT drew a frame (#3232). That
+// frame (hiddenPix) is painted into the window as it becomes visible,
+// within ShowWindow (paintHidden).
 func (s *surface) showDrawn() (shown func()) {
-	if !s.pixels {
-		s.uncloak()
-		return s.fillUnder
+	s.uncloak()
+	if s.pixels {
+		return s.paintHidden
 	}
-	return func() {
-		f := s.hiddenPix
-		if f == nil {
-			// A frame drew into the window as it showed (a maximized
-			// one's, at its new size), which revealed it, or WM_PAINT
-			// draws one, which reveals it.
-			return
-		}
-		s.hiddenPix = nil
-		dc, _, _ := procGetDC.Call(s.hwnd)
-		if dc == 0 {
-			return
-		}
-		s.setDIBits(dc, f.pix, f.stride, f.width, f.height)
-		procReleaseDC.Call(s.hwnd, dc)
-		procGdiFlush.Call()
-		s.uncloak()
+	return s.fillUnder
+}
+
+// paintHidden paints into the window, now visible, the last frame drawn in
+// memory while it was hidden (hiddenPix), which GDI drew nowhere. The
+// window calls it on WM_WINDOWPOSCHANGED as it shows, before DWM composes
+// it, and Show once ShowWindow returned, in case it did not.
+func (s *surface) paintHidden() {
+	f := s.hiddenPix
+	if f == nil || !s.w.IsVisible() {
+		// None held: a frame drew into the window as it showed (a
+		// maximized one's, at its new size), or WM_PAINT draws one.
+		return
+	}
+	s.hiddenPix = nil
+	dc, _, _ := procGetDC.Call(s.hwnd)
+	if dc == 0 {
+		return
+	}
+	s.setDIBits(dc, f.pix, f.stride, f.width, f.height)
+	procReleaseDC.Call(s.hwnd, dc)
+	procGdiFlush.Call()
+}
+
+// drawFirst draws the content's first frame now, in a window about to
+// show, should it have asked for it (drawHidden) and not drawn it yet, as
+// when the window shows on the turn it was made. Shown before, the window
+// would show cloaked and uncloak once WM_PAINT drew the frame, which DWM
+// does not animate (#3634). Within that frame, as when its view shows the
+// window, hiddenFrame is false already, so it is not drawn twice. A window
+// whose frames show through DirectComposition is left to show cloaked: its
+// frame, presented now, would reach DWM after the window (reveal).
+func (s *surface) drawFirst() {
+	if !s.drawn && s.hiddenFrame && !s.viaComposition() {
+		s.drawHidden()
 	}
 }
 
@@ -475,8 +530,13 @@ type heldFrame struct {
 }
 
 // FirstFrame tells that the content's first frame reached the surface
-// (platform.FirstFrameSurface).
-func (s *surface) FirstFrame() { s.drawn = true }
+// (platform.FirstFrameSurface). The content takes the window to show until
+// then: one that drew its first frame hidden, as an app started into its
+// tray icon, is told it does not, once the frame is done.
+func (s *surface) FirstFrame() {
+	s.drawn = true
+	s.w.b.post(s.tellOcclusion)
+}
 
 var _ platform.FirstFrameSurface = (*surface)(nil)
 
@@ -514,9 +574,29 @@ func (s *surface) drawNow() {
 }
 
 // Occluded reports whether nothing of the window shows on screen: while it
-// is minimized. Windows covered by others, or on another virtual desktop,
-// show.
-func (s *surface) Occluded() bool { return s.w.state == sizeMinimized }
+// is minimized or hidden. Windows covered by others, or on another virtual
+// desktop, show.
+func (s *surface) Occluded() bool { return s.w.state == sizeMinimized || !s.w.IsVisible() }
+
+// tellOcclusion sends SurfaceHidden as nothing of the window shows any
+// more, minimized or hidden, and SurfaceShown as some of it does again.
+func (s *surface) tellOcclusion() {
+	// DestroyWindow hides the window before WM_DESTROY: that tells
+	// nothing to content going away.
+	if s.w.closed || s.w.destroying {
+		return
+	}
+	out := s.Occluded()
+	if out == s.out {
+		return
+	}
+	s.out = out
+	ev := platform.SurfaceEvent{Kind: platform.SurfaceShown}
+	if out {
+		ev.Kind = platform.SurfaceHidden
+	}
+	s.send(ev)
+}
 
 // RefreshRate returns the refresh rate of the monitor showing the window,
 // in its current display mode.
@@ -647,7 +727,7 @@ func (s *surface) PresentPixels(pix []byte, stride, width, height int) {
 	s.pixels = true
 	if !s.w.IsVisible() {
 		// GDI draws nothing in a hidden window: the frame is painted as
-		// it shows (showDrawn).
+		// it shows (paintHidden).
 		f := s.hiddenPix
 		if f == nil {
 			f = &heldFrame{}
@@ -729,11 +809,19 @@ func cursorHandle(c platform.Cursor) uintptr {
 	return h
 }
 
+// imeEnabled reports whether to associate the window's IMM context.
+// Without input methods, the window has no input context: keys type the
+// layout's characters, as WM_CHAR, as winit's do. A password field
+// (Traits.Secure) has none either, so no candidate window shows what is
+// typed in it.
+func imeEnabled(t platform.TextInputState) bool {
+	return t.Active && !t.NoInputMethod && !t.Traits.Secure
+}
+
 func (s *surface) SetTextInput(t platform.TextInputState) {
-	// Without input methods, the window has no input context: keys type
-	// the layout's characters, as WM_CHAR, as winit's do.
-	active, caret := t.Active && !t.NoInputMethod, t.Caret
-	if s.input.Active && s.input.Client != t.Client {
+	active, caret := imeEnabled(t), t.Caret
+	changedClient := s.input.Client != t.Client
+	if s.input.Active && changedClient {
 		s.clientComposition.Reset()
 		if himc, _, _ := procImmGetContext.Call(s.hwnd); himc != 0 {
 			procImmNotifyIME.Call(himc, niCompositionStr, cpsCancel, 0)
@@ -742,6 +830,10 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 		s.reconvert = nil
 	}
 	s.input = t
+	ascii := active && t.Traits.Keyboard.ASCII()
+	if !ascii {
+		s.setIMEASCII(false) // restore before disassociating the context
+	}
 	if active != s.ime {
 		s.ime = active
 		if active {
@@ -755,10 +847,54 @@ func (s *surface) SetTextInput(t platform.TextInputState) {
 			procImmAssociateContextEx.Call(s.hwnd, 0, 0)
 		}
 	}
+	if ascii && (!s.imeASCII || changedClient) {
+		// Microsoft Pinyin sets its own mode once it has seen the focus
+		// arrive, after this: switch when the queue has gone quiet.
+		procSetTimer.Call(s.hwnd, timerIMEASCII, userTimerMinimum, 0)
+	}
 	s.caret = caret
 	if active {
 		s.placeIME()
 	}
+}
+
+// setIMEASCII starts an ASCII field in alphanumeric mode, or puts the
+// user's mode back as it leaves. Microsoft Pinyin keeps composing on
+// either the input scope or the conversion mode alone; it takes both.
+func (s *surface) setIMEASCII(ascii bool) {
+	if !ascii {
+		procKillTimer.Call(s.hwnd, timerIMEASCII)
+		if !s.imeASCII {
+			return
+		}
+		s.imeASCII = false
+		if has(procSetInputScope) {
+			procSetInputScope.Call(s.hwnd, isDefault)
+		}
+	} else if focus, _, _ := procGetFocus.Call(); focus != s.hwnd {
+		return // the window laid out a focused field before it has the keyboard
+	}
+	himc, _, _ := procImmGetContext.Call(s.hwnd)
+	if himc == 0 {
+		return
+	}
+	defer procImmReleaseContext.Call(s.hwnd, himc)
+	var conversion, sentence uint32
+	if ok, _, _ := procImmGetConversion.Call(himc, uintptr(unsafe.Pointer(&conversion)), uintptr(unsafe.Pointer(&sentence))); ok == 0 {
+		return
+	}
+	if ascii {
+		if !s.imeASCII {
+			s.imeConversion, s.imeASCII = conversion, true
+		}
+		if has(procSetInputScope) {
+			procSetInputScope.Call(s.hwnd, isAlphanumericHalfWidth)
+		}
+		conversion &^= imeCModeNative | imeCModeFullShape
+	} else {
+		conversion = s.imeConversion
+	}
+	procImmSetConversion.Call(himc, uintptr(conversion), uintptr(sentence))
 }
 
 // placeIME puts the input method's composition and candidate windows at
@@ -842,20 +978,32 @@ func systemMetric(metric, hwnd uintptr) uintptr {
 	return n
 }
 
+// mouseMoved handles a WM_MOUSEMOVE.
+func (s *surface) mouseMoved(lp uintptr) {
+	if s.promotedPen() {
+		s.penMoved(int32(int16(loword(lp))), int32(int16(hiword(lp))))
+		return
+	}
+	s.pointer(platform.PointerMove, lp, 0)
+}
+
 func (s *surface) pointer(kind platform.SurfaceEventKind, lp uintptr, button int) {
 	x, y := int16(loword(lp)), int16(hiword(lp))
+	at, _, _ := procGetMessageTime.Call()
 	clicks := 0
 	if kind == platform.PointerDown {
 		// A press carries no count: it follows the double-click time and
 		// the rectangle centered on the last press, in the window's pixels,
 		// as set.
 		ms, _, _ := procGetDoubleClickTime.Call()
-		at, _, _ := procGetMessageTime.Call()
 		w, h := systemMetric(smCxDoubleClk, s.hwnd), systemMetric(smCyDoubleClk, s.hwnd)
 		clicks = s.clicks.Press(button, float64(x), float64(y), uint32(at), platform.DoubleClick{Time: time.Duration(ms) * time.Millisecond, DX: float64(w) / 2, DY: float64(h) / 2})
 	}
-	pointer, pressure := s.mouseDevice()
-	s.send(platform.SurfaceEvent{Kind: kind, X: s.toDIP(int32(x)), Y: s.toDIP(int32(y)), Button: button, Clicks: clicks, Mods: mods(), Pointer: pointer, Pressure: pressure})
+	extra, _, _ := procGetMessageExtraInfo.Call()
+	p := s.mouseSample(uint32(extra), uint32(at))
+	ev := p.event(kind, s.toDIP(int32(x)), s.toDIP(int32(y)))
+	ev.Button, ev.Clicks, ev.Mods = button, clicks, mods()
+	s.send(ev)
 }
 
 // takeKeyboard gives the surface the keyboard as a press lands on it,
@@ -895,6 +1043,13 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			return 0, true // the web view under the pointer takes it
 		}
 	case wmTimer:
+		if wp == timerIMEASCII {
+			procKillTimer.Call(hwnd, timerIMEASCII)
+			if s.ime && s.input.Traits.Keyboard.ASCII() {
+				s.setIMEASCII(true)
+			}
+			return 0, true
+		}
 		if wp == timerUncloak {
 			procKillTimer.Call(hwnd, timerUncloak)
 			s.uncloak()
@@ -976,6 +1131,13 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			s.canceledUp = true
 			procReleaseCapture.Call()
 		}
+		if len(s.pen) > 0 && !s.w.closed {
+			// The pen's moves, once DefWindowProc had the message: a
+			// handler may run a modal loop, as of a drag.
+			r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(m), wp, lp)
+			s.sendPenMoves()
+			return r, true
+		}
 		return 0, false
 	case wmPointerCaptureChanged:
 		// A finger another window took: its touch ends there, and the
@@ -992,7 +1154,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			s.tracking = true
 		}
-		s.pointer(platform.PointerMove, lp, 0)
+		s.mouseMoved(lp)
 		return 0, true
 	case wmMouseLeave:
 		s.tracking = false
@@ -1121,13 +1283,19 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		return dlgcWantAllKeys | dlgcWantChars, true
 	case wmSetFocus:
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceFocus})
+		// A field that took the focus before the window had the keyboard
+		// switches now: the content need not tell it again.
+		if s.ime && s.input.Traits.Keyboard.ASCII() && !s.imeASCII {
+			procSetTimer.Call(hwnd, timerIMEASCII, userTimerMinimum, 0)
+		}
 		return 0, true
 	case wmKillFocus:
+		s.setIMEASCII(false)
 		s.send(platform.SurfaceEvent{Kind: platform.SurfaceBlur})
 		return 0, true
 	case wmKeyDown, wmSysKeyDown:
 		s.clientComposition.Reset()
-		s.keyTaken, s.menuRan = false, false
+		s.keyTaken, s.menuRan, s.acted = false, false, false
 		modifiers := mods()
 		if modifierKey(wp) {
 			s.send(platform.SurfaceEvent{Kind: platform.ModifiersChanged, Mods: modifiers})
@@ -1140,7 +1308,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 		rawTaken := false
 		k, physical, ok := keyAndPosition(wp, lp, false, modifiers)
 		if ok {
-			s.keyTaken = s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Mods: modifiers, Repeat: lp&(1<<30) != 0})
+			s.keyTaken = s.send(platform.SurfaceEvent{Kind: platform.KeyPressed, Key: k, PhysicalKey: physical, Code: keyCode(wp, lp), Mods: modifiers, Repeat: lp&(1<<30) != 0, Handled: &s.acted})
 		} else {
 			rawTaken = s.rawKey(platform.RawKeyPressed, wp, lp, physical, modifiers)
 			s.keyTaken = rawTaken
@@ -1187,7 +1355,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 			return 0, true
 		}
 	case wmChar:
-		if s.menuRan {
+		if s.menuRan || s.acted {
 			return 0, true
 		}
 		c := uint16(wp)
@@ -1269,6 +1437,7 @@ func (s *surface) message(hwnd uintptr, m uint32, wp, lp uintptr) (uintptr, bool
 	case wmGetObject:
 		return s.getObject(wp, lp)
 	case wmDestroy:
+		s.setIMEASCII(false)
 		s.CancelDataDrag()
 		s.destroyAccess()
 		s.revokeFileDrops()

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo/internal/media"
 	"github.com/egoist/mygo/internal/reactive"
@@ -98,9 +99,12 @@ type VideoPlayer struct {
 
 	// eng, unless nil, plays the video with the system's framework; the
 	// fields after it are a decoder's.
-	eng  media.Engine
-	loop bool
-	held bool
+	eng        media.Engine
+	engCleanup runtime.Cleanup
+	wakeMu     sync.Mutex
+	wake       func()
+	loop       bool
+	held       bool
 	// seen says a Video showed it, which lets it play.
 	seen  bool
 	ready bool
@@ -141,6 +145,10 @@ type VideoPlayer struct {
 	// (graphAlone).
 	ask    chan struct{}
 	resume videoResume
+
+	pip *videoPiP
+	// views are the elements showing it.
+	views []Element
 }
 
 // videoStatus is what a player reports.
@@ -230,7 +238,13 @@ func NewVideoPlayer(d VideoDecoder) (*VideoPlayer, error) {
 func NewEngineVideoPlayer(e media.Engine) *VideoPlayer {
 	p := newVideoPlayer(&Bitmap{img: scene.NewImageRGBA(0, 0, nil)})
 	p.eng, p.held = e, true
-	e.SetWake(p.wakeEngine)
+	w := weak.Make(p)
+	e.SetWake(func() {
+		if p := w.Value(); p != nil {
+			p.wakeEngine()
+		}
+	})
+	p.engCleanup = runtime.AddCleanup(p, func(e media.Engine) { go e.Close() }, e)
 	p.publish()
 	return p
 }
@@ -252,20 +266,13 @@ func (p *VideoPlayer) wakeFn() {
 		wake = p.dec.wake
 		p.dec.mu.Unlock()
 	} else {
-		videoWakes.Lock()
-		wake = videoWakes.m[p]
-		videoWakes.Unlock()
+		p.wakeMu.Lock()
+		wake = p.wake
+		p.wakeMu.Unlock()
 	}
 	if wake != nil {
 		wake()
 	}
-}
-
-// videoWakes are the wakes of the system's players shown, by player,
-// which engines call from their goroutines.
-var videoWakes struct {
-	sync.Mutex
-	m map[*VideoPlayer]func()
 }
 
 // setWake sets what wakes the window showing the video, nil for none.
@@ -276,16 +283,9 @@ func (p *VideoPlayer) setWake(fn func()) {
 		p.dec.mu.Unlock()
 		return
 	}
-	videoWakes.Lock()
-	defer videoWakes.Unlock()
-	if fn == nil {
-		delete(videoWakes.m, p)
-		return
-	}
-	if videoWakes.m == nil {
-		videoWakes.m = map[*VideoPlayer]func(){}
-	}
-	videoWakes.m[p] = fn
+	p.wakeMu.Lock()
+	p.wake = fn
+	p.wakeMu.Unlock()
 }
 
 // Video returns an element showing a player's video, as Image shows a
@@ -312,7 +312,13 @@ func Video(p *VideoPlayer) *ImageElement {
 	}
 	e := c.e
 	p.attach(e)
-	reactive.OnCleanup(func() { p.detach(e) })
+	p.views = append(p.views, img.Element)
+	reactive.OnCleanup(func() {
+		p.detach(e)
+		if i := slices.Index(p.views, img.Element); i >= 0 {
+			p.views = slices.Delete(p.views, i, i+1)
+		}
+	})
 	hidden := c.WindowHidden()
 	first := true
 	Effect(func() {
@@ -366,6 +372,11 @@ func videosOf(e *engine) *[]*VideoPlayer {
 	if vs == nil {
 		vs = new([]*VideoPlayer)
 		e.videos = vs
+		e.afterFrame(func() {
+			for _, v := range *vs {
+				v.placePiP(e)
+			}
+		})
 	}
 	return vs
 }
@@ -409,6 +420,7 @@ func (p *VideoPlayer) drive(now bool) {
 		} else {
 			p.at = to.clock()
 			p.setWake(func() { to.host.post(p.tick) })
+			p.syncPiP()
 		}
 	}
 	if p.eng != nil {
@@ -432,7 +444,7 @@ func (p *VideoPlayer) holdEngine() {
 	if p.e != nil {
 		p.seen = true
 	}
-	p.hold(!p.seen || p.muted && (p.e == nil || p.e.reduceMotion || p.e.out()))
+	p.hold(!p.seen || p.muted && !p.pipActive() && (p.e == nil || p.e.reduceMotion || p.e.out()))
 }
 
 // schedule moves the video on in d.
@@ -469,6 +481,12 @@ func (p *VideoPlayer) tick() {
 // tickEngine shows the picture the system's engine has due.
 func (p *VideoPlayer) tickEngine() {
 	v := p.eng
+	if f, ok := v.(media.Follower); ok {
+		// The system played or paused it.
+		if playing, changed := f.Followed(); changed {
+			p.paused = !playing
+		}
+	}
 	state, err := v.State()
 	if state == media.Ended && p.loop {
 		state = media.Ready
@@ -619,8 +637,7 @@ func (p *VideoPlayer) Play() {
 	p.paused = false
 	if p.eng != nil {
 		if p.state == media.Ended {
-			p.eng.Seek(0)
-			p.state = media.Ready
+			p.seekEngine(0)
 		}
 		if !p.held {
 			p.eng.Play()
@@ -746,12 +763,7 @@ func (p *VideoPlayer) Seek(d time.Duration) {
 		return
 	}
 	if p.eng != nil {
-		p.eng.Seek(max(d, 0))
-		now := time.Now()
-		p.seekUntil, p.seekLast, p.sought = now.Add(time.Second), now.Add(10*time.Second), false
-		if p.state == media.Ended {
-			p.state = media.Ready
-		}
+		p.seekEngine(max(d, 0))
 	} else {
 		if p.e != nil {
 			p.at = p.e.clock()
@@ -759,6 +771,19 @@ func (p *VideoPlayer) Seek(d time.Duration) {
 		p.seekDecoder(max(d, 0))
 	}
 	p.changed()
+}
+
+// seekEngine seeks the system's engine to d, and looks for the picture
+// there each frame for a while (seekUntil): a paused engine may give it
+// with no wake, as when Play plays an ended video again from its start
+// and the app pauses it at once.
+func (p *VideoPlayer) seekEngine(d time.Duration) {
+	p.eng.Seek(d)
+	now := time.Now()
+	p.seekUntil, p.seekLast, p.sought = now.Add(time.Second), now.Add(10*time.Second), false
+	if p.state == media.Ended {
+		p.state = media.Ready
+	}
 }
 
 // SetRate plays the video r times as fast, keeping the pitch of its
@@ -818,6 +843,8 @@ func (p *VideoPlayer) Close() {
 	p.cancelTick()
 	p.setWake(nil)
 	if p.eng != nil {
+		p.engCleanup.Stop()
+		p.releasePiP()
 		p.eng.SetWake(nil)
 		p.eng.Close()
 		p.state = media.Ended

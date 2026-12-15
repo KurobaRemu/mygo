@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/egoist/mygo/internal/accelerator"
@@ -346,6 +347,27 @@ var testFailWebViews int
 // TestFailWebViews makes the next n creations of webviews fail, as WebView2
 // reports a failure, when it would have created them; 0 lets them be.
 func TestFailWebViews(n int) { testFailWebViews = n }
+
+// TestPageController reports whether the controller of a window's page is
+// visible, and the page's MemoryUsageTargetLevel (ICoreWebView2_19), -1 on
+// runtimes older than it; ok is false until the web view is made.
+func TestPageController(hwnd uintptr) (visible bool, memoryTarget int, ok bool) {
+	w := theBackend.windows[hwnd]
+	if w == nil || w.controller == 0 || w.webview == 0 {
+		return false, 0, false
+	}
+	var v int32
+	comCall(w.controller, ctlGetIsVisible, uintptr(unsafe.Pointer(&v)))
+	memoryTarget = -1
+	if wv19 := queryInterface(w.webview, &iidICoreWebView2_19); wv19 != 0 {
+		var level int32
+		if !failed(comCall(wv19, wv19GetMemoryUsageTargetLevel, uintptr(unsafe.Pointer(&level)))) {
+			memoryTarget = int(level)
+		}
+		release(wv19)
+	}
+	return v != 0, memoryTarget, true
+}
 
 // TestTopNonClient returns how many pixels at the top of a window are not
 // its client area, and how many a hidden title bar keeps there on this
@@ -856,6 +878,13 @@ func TestMaximizeButton(hwnd uintptr, press bool) uintptr {
 // with the modifiers held, as the thread's keyboard state tells them while
 // it handles the messages: the window needs not be in front.
 func TestSurfaceKey(hwnd uintptr, vk byte, mods ...byte) bool {
+	return TestSurfaceTyping(hwnd, vk, 0, mods...)
+}
+
+// TestSurfaceTyping is TestSurfaceKey with the WM_CHAR of the character
+// char between the key's press and release, as TranslateMessage posts it
+// for a key that types: Ctrl+Space types a space. A char of 0 sends none.
+func TestSurfaceTyping(hwnd uintptr, vk byte, char rune, mods ...byte) bool {
 	w := theBackend.windows[hwnd]
 	if w == nil || w.surface == nil {
 		return false
@@ -869,11 +898,16 @@ func TestSurfaceKey(hwnd uintptr, vk byte, mods ...byte) bool {
 	}
 	setState.Call(uintptr(unsafe.Pointer(&state)))
 	defer setState.Call(uintptr(unsafe.Pointer(&saved)))
-	down, up := uint32(wmKeyDown), uint32(wmKeyUp)
+	down, chr, up := uint32(wmKeyDown), uint32(wmChar), uint32(wmKeyUp)
 	if state[vkMenu] != 0 {
-		down, up = wmSysKeyDown, wmSysKeyUp
+		down, chr, up = wmSysKeyDown, wmSysChar, wmSysKeyUp
 	}
 	procSendMessageW.Call(w.surface.hwnd, uintptr(down), uintptr(vk), 1)
+	if char != 0 {
+		for _, u := range utf16.Encode([]rune{char}) {
+			procSendMessageW.Call(w.surface.hwnd, uintptr(chr), uintptr(u), 1)
+		}
+	}
 	procSendMessageW.Call(w.surface.hwnd, uintptr(up), uintptr(vk), 1|3<<30)
 	return true
 }
@@ -1034,6 +1068,11 @@ func TestMaximizedRects(hwnd uintptr) (window, shown, client, monitor, work [4]i
 	four := func(r rect) [4]int32 { return [4]int32{r.Left, r.Top, r.Right, r.Bottom} }
 	return four(r), four(s), [4]int32{origin.X, origin.Y, origin.X + c.Right, origin.Y + c.Bottom}, four(mi.Monitor), four(mi.Work), z != 0
 }
+
+// TestSideEdges reports whether windows without a caption resize from side
+// edges over their content, as on Windows 10 (sideBorders), rather than
+// from borders outside it.
+func TestSideEdges() bool { return !windows11() }
 
 // TestHitTest reports what Windows' hit test answers at a point of a
 // window, in pixels from the top-left of its client area (negative from
@@ -1250,4 +1289,55 @@ func describeWindow(hwnd, other uintptr) string {
 		return fmt.Sprintf("a window of the app (%s)", class)
 	}
 	return fmt.Sprintf("another process's (%d, %s)", pid, class)
+}
+
+// TestMenuPainted reports whether the popup menu the main thread shows
+// has been painted on the screen: whether any of it is the ink of its
+// items, which is all a menu that Windows showed without invalidating it
+// lacks. It reads the screen, what DWM composites, rather than asking the
+// menu to print itself, which would paint it. ok is false when no menu
+// shows.
+func TestMenuPainted() (painted, ok bool) {
+	popups := threadPopups()
+	if len(popups) == 0 {
+		return false, false
+	}
+	var r rect
+	if got, _, _ := procGetWindowRect.Call(popups[0], uintptr(unsafe.Pointer(&r))); got == 0 {
+		return false, false
+	}
+	w, h := r.Right-r.Left, r.Bottom-r.Top
+	if w <= 0 || h <= 0 {
+		return false, false
+	}
+	screen, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screen)
+	dc, _, _ := procCreateCompatibleDC.Call(screen)
+	defer procDeleteDC.Call(dc)
+	bmp, _, _ := procCreateCompatibleBitmap.Call(screen, uintptr(w), uintptr(h))
+	defer procDeleteObject.Call(bmp)
+	old, _, _ := procSelectObject.Call(dc, bmp)
+	defer procSelectObject.Call(dc, old)
+	// CAPTUREBLT: with the layered windows, as a menu's is.
+	const captureBlt = 0x40000000
+	if got, _, _ := procBitBlt.Call(dc, 0, 0, uintptr(w), uintptr(h), screen, uintptr(r.Left), uintptr(r.Top), srcCopy|captureBlt); got == 0 {
+		return false, false
+	}
+	ink := theBackend.menuPalette().text
+	near := func(px uint32) bool {
+		for shift := 0; shift < 24; shift += 8 {
+			if d := int(px>>shift&0xFF) - int(ink>>shift&0xFF); d < -24 || d > 24 {
+				return false
+			}
+		}
+		return true
+	}
+	for y := range h {
+		for x := range w {
+			if px, _, _ := procGetPixel.Call(dc, uintptr(x), uintptr(y)); near(uint32(px)) {
+				return true, true
+			}
+		}
+	}
+	return false, true
 }

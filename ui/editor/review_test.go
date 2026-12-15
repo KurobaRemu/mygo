@@ -788,3 +788,24 @@ func (h *checkingHighlighter) Highlight(int, time.Duration) bool { return true }
 func (h *checkingHighlighter) Tokens(_ int, _ string, dst []Token) ([]Token, bool) {
 	return dst, true
 }
+
+func TestReplaceAllBatches(t *testing.T) {
+	gap := strings.Repeat("z", 8192)
+	before := strings.Repeat("id1 ID2\r\n", 900) + gap + "\rid3 id4\n"
+	after := strings.Repeat("值1 值2\r\n", 900) + gap + "\r值3 值4\n"
+	ct := newEditorTest(t, "", "|"+before)
+	f := &ct.st.ed.find
+	f.open, f.regex, f.caseSens, f.stale = true, true, false, true
+	f.query, f.replace = `id(?P<num>[0-9]+)`, "值${num}"
+	b := ct.st.Buffer
+	f.replaceAll(&ct.st.ed)
+	if written(t, b) != after {
+		t.Fatal("replacement changed text or line endings")
+	}
+	if !b.Undo() || written(t, b) != before || b.CanUndo() {
+		t.Fatal("one undo did not restore the original document")
+	}
+	if !b.Redo() || written(t, b) != after {
+		t.Fatal("redo did not restore the replacements")
+	}
+}

@@ -83,11 +83,23 @@ func (t Text) Markdown() string {
 			if strings.Contains(info, "`") {
 				fence = "~~~"
 			}
+			// One pass over the block for its longest run of the
+			// fence character: the fence is one longer, as codeSpan
+			// fences a span. Rescanning per added backtick made
+			// exporting a block quadratic in its longest run.
+			longest, run := 0, 0
 			for k := i; k < len(paras) && sameCodeBlock(st, paras[k].Style); k++ {
-				for strings.Contains(plainOf(paras[k]), fence) {
-					fence += fence[:1]
+				for _, r := range plainOf(paras[k]) {
+					if r == rune(fence[0]) {
+						run++
+						longest = max(longest, run)
+					} else {
+						run = 0
+					}
 				}
+				run = 0
 			}
+			fence = strings.Repeat(fence[:1], max(3, longest+1))
 			if strings.HasPrefix(info, fence[:1]) {
 				// Not a longer fence.
 				info = " " + info
@@ -186,9 +198,8 @@ func isASCIIPunct(c byte) bool {
 
 func isASCIILetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
-// lineSeparator breaks a line within a paragraph: Markdown's soft line
-// break, as a table's cells break lines.
-const lineSeparator = '\u2028'
+// lineSeparator breaks a line within a paragraph (LineSeparator).
+const lineSeparator = LineSeparator
 
 // plainOf returns the text of a paragraph.
 func plainOf(p Paragraph) string {

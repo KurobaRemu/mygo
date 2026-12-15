@@ -3,6 +3,7 @@ package syntax
 import (
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -66,17 +67,13 @@ var templateHosts sync.Map
 func languageForBase(base string) *Language {
 	ext := strings.ToLower(path.Ext(base))
 	for _, l := range Languages() {
-		for _, f := range l.Filenames {
-			if f == base {
-				return l
-			}
+		if slices.Contains(l.Filenames, base) {
+			return l
 		}
 	}
 	for _, l := range Languages() {
-		for _, e := range l.Extensions {
-			if e == ext {
-				return l
-			}
+		if slices.Contains(l.Extensions, ext) {
+			return l
 		}
 	}
 	return nil
@@ -94,10 +91,8 @@ func LanguageForText(filename, text string) *Language {
 		return nil
 	}
 	for _, l := range Languages() {
-		for _, i := range l.Interpreters {
-			if i == name {
-				return l
-			}
+		if slices.Contains(l.Interpreters, name) {
+			return l
 		}
 	}
 	return nil
@@ -294,7 +289,7 @@ func makeLanguages() {
 		}
 	}
 	python := &Language{
-		Name: "Python", Extensions: []string{".py", ".pyi", ".pyw"}, Filenames: []string{"SConstruct", "SConscript"}, Interpreters: []string{"python", "pypy"}, LineComment: "#",
+		Name: "Python", Extensions: []string{".py", ".pyi", ".pyw"}, Filenames: []string{"SConstruct", "SConscript"}, Interpreters: []string{"python", "pypy"}, LineComment: "#", IndentScopes: true,
 		Imports:  regexp.MustCompile(`^(import|from)\s`),
 		Brackets: cBrackets, AutoClose: cAutoClose("\"", "'"), TabSize: 4,
 		IncreaseIndent: regexp.MustCompile(`^\s*(class|def|elif|else|except|finally|for|if|try|while|with|async|match|case)\b.*:\s*(#.*)?$|[\[({]\s*$`),
@@ -314,11 +309,12 @@ func makeLanguages() {
 				{open: "\"", close: "\"", prefix: "b", escape: '\\', multiline: true, kind: TokenString},
 				{open: "#\"", close: "\"#", prefix: "r", multiline: true, kind: TokenString},
 				{open: "\"", close: "\"", prefix: "r", multiline: true, kind: TokenString},
-				{open: "'", close: "'", escape: '\\', kind: TokenString}},
+				{open: "'", close: "'", escape: '\\', kind: TokenString},
+				{open: "'", close: "'", prefix: "b", escape: '\\', kind: TokenString}},
 			words: words(TokenKeyword, "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait type unsafe use where while yield",
 				TokenType, "bool char f32 f64 i8 i16 i32 i64 i128 isize str u8 u16 u32 u64 u128 usize String Vec Option Result Box",
 				TokenConstant, "true false None Some Ok Err"),
-			calls: true, capitalTypes: true, directives: false, decorator: '#', operators: cOperators},
+			calls: true, capitalTypes: true, directives: false, lifetimes: true, decorator: '#', operators: cOperators},
 	}
 	cWords := []any{TokenKeyword, "auto break case const continue default do else enum extern for goto if inline register restrict return sizeof static struct switch typedef union volatile while _Alignas _Alignof _Atomic _Bool _Generic _Noreturn _Static_assert _Thread_local",
 		TokenType, "char double float int long short signed unsigned void size_t ssize_t int8_t int16_t int32_t int64_t uint8_t uint16_t uint32_t uint64_t bool FILE",
@@ -440,7 +436,7 @@ func makeLanguages() {
 			identChars: "-", variables: true, operators: "|&;<>=!*?"},
 	}
 	yaml := &Language{
-		Name: "YAML", Extensions: []string{".yaml", ".yml"}, Filenames: []string{".clang-format"}, LineComment: "#",
+		Name: "YAML", Extensions: []string{".yaml", ".yml"}, Filenames: []string{".clang-format"}, LineComment: "#", IndentScopes: true,
 		Brackets: cBrackets, AutoClose: cAutoClose("\"", "'"), TabSize: 2,
 		IncreaseIndent: regexp.MustCompile(`:\s*(#.*)?$|^\s*-\s*$`),
 		Tokenizer: &lexer{lineComments: []string{"#"}, strings: []lexString{cString("\""), {open: "'", close: "'", kind: TokenString}},

@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/style"
 )
 
 // Going back with a gesture, in a Router: iOS's swipe from the screen's
@@ -23,11 +24,27 @@ const predictiveReach = 0.35
 // pagePeek is a gesture's page before, under the page shown.
 type pagePeek struct {
 	v *routeView
+	// entry distinguishes pages that share the layout beneath the gesture.
+	entry *routeEntry
 	// under is the page before, and shown the page the gesture takes
 	// back.
 	under, shown *routePage
+	// loc is where the page beneath was before, empty for one just made.
+	loc string
+	// inner are the pages shown for it in the layouts beneath.
+	inner []innerPeek
+	// side is +1 left to right, -1 right to left, matching v.slide().
+	side float32
 	// settle cancels the slide back of a gesture given up.
 	settle func()
+}
+
+// innerPeek is a page shown inside a layout for a gesture, where it was
+// before, empty for one just made, and the page the layout showed.
+type innerPeek struct {
+	page  *routePage
+	loc   string
+	shown uint64
 }
 
 // backRouter returns the Router the Back key goes back in now, nil when
@@ -48,12 +65,11 @@ func (f *fingers) backRouter() *Router {
 	return nil
 }
 
-// backView returns the view whose page a gesture going back moves in r,
-// and the entry it goes back to: the shallowest view whose page the entry
-// before shows another of. nil where the pages do not slide, or the entry
-// before is the same page with another query.
-func backView(r *Router) (*routeView, *routeEntry) {
-	if r == nil || r.at == 0 || r.Transition != PageAuto || r.stackMoves {
+// backRouteView returns the shallowest view whose page going back in r
+// replaces, and the entry it goes back to. nil when r cannot go back or
+// the entry before shows the same page (as with another query).
+func backRouteView(r *Router) (*routeView, *routeEntry) {
+	if r == nil || r.at == 0 {
 		return nil, nil
 	}
 	cur, prev := r.entries[r.at], r.entries[r.at-1]
@@ -67,21 +83,37 @@ func backView(r *Router) (*routeView, *routeEntry) {
 	for _, v := range r.views {
 		if v.level == level && v.shown == cur.pages[level] && v.pages[v.shown] != nil &&
 			(v.parent == nil || v.parent.page.id == cur.pages[level-1]) {
-			if v.c.e.reduceMotion {
-				return nil, nil
-			}
 			return v, prev
 		}
 	}
 	return nil, nil
 }
 
+// backView returns the view whose page a gesture going back moves in r,
+// and the entry it goes back to: the shallowest view whose page the entry
+// before shows another of. nil where the pages do not slide, the page shown
+// prevents its pop, or the entry before is the same page with another query.
+func backView(r *Router) (*routeView, *routeEntry) {
+	v, prev := backRouteView(r)
+	if v == nil || r.stackMoves || v.c.e.reduceMotion || r.prevents(r.current()) {
+		return nil, nil
+	}
+	switch v.pages[v.shown].pageTransition() {
+	case PageAuto, PageSlide, PageSlideFade:
+		return v, prev
+	}
+	return nil, nil
+}
+
+// Router.View links preview construction only in apps that show a router.
+var startPagePeek func(*routeView, *routeEntry)
+
 // startSwipe starts a gesture going back in the Router the Back key goes
 // back in, if its page slides.
 func (f *fingers) startSwipe() {
 	f.giveUpSwipe()
 	if v, prev := backView(f.backRouter()); v != nil {
-		v.peekStart(prev)
+		startPagePeek(v, prev)
 		f.swipe = v
 	}
 }
@@ -106,7 +138,7 @@ func (f *fingers) giveUpSwipe() {
 }
 
 // backGesture follows Android's predictive back. Letting go goes back
-// with the back key, which commits it (routeView.update); or it comes as
+// with the back key, which commits it (routeView.showPage); or it comes as
 // cancelled.
 func (f *fingers) backGesture(ev platform.SurfaceEvent) bool {
 	switch ev.Text {
@@ -130,20 +162,63 @@ func (v *routeView) peekStart(prev *routeEntry) {
 	v.done()
 	e := v.c.e
 	id := v.r.pageAt(prev, v.level)
-	under := v.pages[id]
-	if under == nil {
-		under = v.make(id, prev)
-	} else {
-		under.frame.Hidden(false)
+	loc := ""
+	if pg := v.pages[id]; pg != nil {
+		loc = pg.loc.Peek()
 	}
+	under := v.show(id, prev, false)
 	shown := v.pages[v.shown]
+	p := &pagePeek{v: v, entry: prev, under: under, shown: shown, loc: loc}
 	// The page shown in front, over the one before.
 	e.unlink(shown.frame.id)
 	e.insert(v.stage.id, shown.frame.id, 0)
 	// The page beneath takes neither the pointer nor the focus until it
-	// shows.
+	// shows. Cache both in temporary layers while the gesture moves them.
 	e.inertRoots = append(e.inertRoots, under.frame.id)
-	p := &pagePeek{v: v, under: under, shown: shown}
+	// After a jump the layout may have last shown a different child.
+	// Follow the previous entry, including layouts made along the way.
+	for i := 0; i < len(v.r.views); i++ {
+		inner := v.r.views[i]
+		if inner.level <= v.level || len(prev.pages) < inner.level ||
+			prev.pages[inner.level-1] != inner.parent.page.id || !e.within(inner.box.id, under.frame.id) {
+			continue
+		}
+		if inner.unpeek != nil {
+			// A gesture of its own still sliding back.
+			inner.unpeek(true)
+		}
+		inner.done()
+		target := v.r.pageAt(prev, inner.level)
+		loc := ""
+		if pg := inner.pages[target]; pg != nil {
+			loc = pg.loc.Peek()
+			if target == inner.shown && loc == prev.loc {
+				continue
+			}
+		}
+		if old := inner.pages[inner.shown]; old != nil && old.id != target {
+			old.frame.Hidden(true)
+		}
+		pg := inner.show(target, prev, false)
+		// Shown already, it stays as the gesture goes back, whichever
+		// of the views follows the router first.
+		p.inner = append(p.inner, innerPeek{pg, loc, inner.shown})
+		inner.shown = target
+	}
+	e.setSlideLayer(under.frame.id, true, false)
+	e.setSlideLayer(shown.frame.id, true, false)
+	upper, lower, _ := v.slide()
+	side := float32(1)
+	if e.rtlAt(v.stage.id) {
+		side = -1
+	}
+	// Set the slide base styles once; peekAt updates only paint-time poses
+	// so every touch move avoids interning throwaway styles or restyling.
+	v.still(shown)
+	shown.frame.baseResolved(&upper)
+	v.still(under)
+	under.frame.baseResolved(&lower)
+	p.side = side
 	v.peek, v.peekX, v.unpeek = p, 0, p.end
 	v.peekAt(0)
 }
@@ -151,16 +226,35 @@ func (v *routeView) peekStart(prev *routeEntry) {
 // peekAt takes the page shown x of the way back, from 0 to 1, the page
 // before moving less beneath it.
 func (v *routeView) peekAt(x float32) {
-	upper, lower, at := v.slide()
+	p := v.peek
+	e := v.c.e
 	v.peekX = x
 	if shown := v.pages[v.shown]; shown != nil {
 		v.still(shown)
-		st := at(upper, 100*x)
-		shown.frame.baseResolved(&st)
+		e.setPeekPose(shown.frame.id, 100*x*p.side)
 	}
-	v.still(v.peek.under)
-	st := at(lower, -30*(1-x))
-	v.peek.under.frame.baseResolved(&st)
+	v.still(p.under)
+	e.setPeekPose(p.under.frame.id, -30*(1-x)*p.side)
+}
+
+// setPeekPose updates id's horizontal slide offset (in percent of its width)
+// at paint time without interning a style or triggering a restyle.
+func (e *engine) setPeekPose(id nodeID, xPercent float32) {
+	l := e.liveOf(id)
+	if !l.posed {
+		l.posed = true
+		e.n(id).flags |= flagPosed
+		e.overflowUp(id)
+	}
+	e.setLivePose(id, style.Transform{XPercent: xPercent})
+}
+
+// clearPeekPose drops the temporary paint-time pose set by setPeekPose.
+func (e *engine) clearPeekPose(id nodeID) {
+	if x := e.ext[id]; x != nil && x.motion != nil && x.motion.live != nil {
+		x.motion.live = nil
+		e.n(id).live = false
+	}
 }
 
 // still stops what moves page pg: a gesture given up sliding it back.
@@ -177,32 +271,29 @@ func (v *routeView) peekGiveUp() {
 	upper, lower, at := v.slide()
 	x := v.peekX
 	v.peekX = 0
-	anim := v.r.animation(-1)
+	p := v.peek
+	anim := p.shown.animation(-1)
 	if e.motion == nil {
 		e.motion = motionCode{}
 	}
 	tr := &Transition{Animation: anim, Pose: true}
 	move := func(pg *routePage, from, to cstyle) {
 		v.still(pg)
+		e.clearPeekPose(pg.frame.id)
 		pg.frame.baseResolved(&to)
 		e.animateWith(pg.frame.id, &from, &to, tr, anim)
 	}
 	if shown := v.pages[v.shown]; shown != nil {
 		move(shown, at(upper, 100*x), upper)
 	}
-	p := v.peek
 	move(p.under, at(lower, -30*(1-x)), at(lower, -30))
-	d := anim.Duration
-	if d <= 0 {
-		d = anim.Spring.SettleTime()
-	}
 	if p.settle != nil {
 		p.settle()
 	}
-	p.settle = e.schedule(d+anim.Delay, func() {
+	p.settle = e.settleAfter(anim.length()+anim.Delay, func() {
 		p.settle = nil
 		if v.peek == p {
-			p.end(true)
+			v.unpeek(true)
 		}
 	})
 	e.wake()
@@ -221,7 +312,31 @@ func (p *pagePeek) end(reset bool) {
 	if v.peek == p {
 		v.peek, v.peekX, v.unpeek = nil, 0, nil
 	}
+	for _, child := range slices.Backward(p.inner) {
+		pg := child.page
+		inner := pg.view
+		if reset && inner.pages[inner.shown] == pg && !pg.current() {
+			if child.loc != "" {
+				pg.loc.Set(child.loc)
+			} else if pg.noKeepAlive {
+				inner.drop(pg)
+			}
+			if pg.frame.Valid() {
+				pg.frame.Hidden(true)
+			}
+			inner.shown = child.shown
+			if old := inner.pages[inner.shown]; old != nil {
+				old.frame.Hidden(false)
+			}
+		}
+		inner.keep()
+	}
 	e.inertRoots = slices.DeleteFunc(e.inertRoots, func(id nodeID) bool { return id == p.under.frame.id })
+	for _, pg := range [2]*routePage{p.shown, p.under} {
+		if pg.frame.Valid() {
+			e.clearPeekPose(pg.frame.id)
+		}
+	}
 	if !reset {
 		return
 	}
@@ -230,14 +345,19 @@ func (p *pagePeek) end(reset bool) {
 			continue
 		}
 		v.still(pg)
+		e.setSlideLayer(pg.frame.id, false, false)
 		pg.frame.baseStyle(pageStyle())
 		if pg.id != v.shown {
-			pg.frame.Hidden(true)
+			pg.hide()
 		}
 	}
 	if v.stage.Valid() {
 		v.stage.baseStyle(pageStyle())
 	}
+	if p.loc != "" {
+		p.under.loc.Set(p.loc)
+	}
+	v.keep()
 	e.wake()
 }
 
@@ -277,8 +397,9 @@ type BackGesture struct {
 // the page shown the gesture's way off the page before, Finish goes back
 // one entry from there, and Cancel slides it back, staying. Where the
 // pages do not slide (Transition, reduced motion, SystemStack), Update
-// moves nothing and Finish goes back all the same. It returns nil where
-// there is no page before. The swipe from iOS's edge and Android's
+// moves nothing and Finish goes back all the same; where the page prevents
+// its pop (Route.PreventPop), Finish calls its OnPopAttempt instead. It
+// returns nil where there is no page before. The swipe from iOS's edge and Android's
 // predictive back need none of it.
 //
 //	var back *ui.BackGesture
@@ -340,7 +461,7 @@ func (g *BackGesture) Finish() {
 	}
 	g.done = true
 	if g.v == nil || g.moving() {
-		g.r.Back()
+		g.r.userBack(1)
 	}
 }
 

@@ -317,3 +317,54 @@ func TestNativeDestinationRejectsMismatchDisabledAndFailedData(t *testing.T) {
 		t.Fatal("data that failed to read was dropped")
 	}
 }
+
+// The paths of files dragged in reach OnDataDragOver as the system offers
+// them, in a copy of their own: neither the driver's slice nor what an
+// element's handler does to its offer changes what the next element hears.
+func TestDataDragOverOffersFiles(t *testing.T) {
+	type heard struct {
+		files []string
+		over  bool
+	}
+	var a, b []heard
+	opts := transfer.DropOptions{Formats: []transfer.Format{transfer.FileList}, Operations: transfer.Copy}
+	tt := NewTester(func() {
+		Row().Children(func() {
+			Box().Style(style.Width(100), style.Height(100)).OnDataDrop(opts, func(transfer.Drop) {}).
+				OnDataDragOver(func(o transfer.Offer, over bool) {
+					a = append(a, heard{slices.Clone(o.Files), over})
+					if len(o.Files) > 0 {
+						o.Files[0] = "changed by a"
+					}
+				})
+			Box().Style(style.Width(100), style.Height(100)).OnDataDrop(opts, func(transfer.Drop) {}).
+				OnDataDragOver(func(o transfer.Offer, over bool) { b = append(b, heard{slices.Clone(o.Files), over}) })
+		})
+	}, 200, 100)
+	files := []string{"/tmp/a.png", "/tmp/b.pdf"}
+	d := &platform.DataDragEvent{Offer: transfer.Offer{Formats: []transfer.Format{transfer.FileList}, Files: files, Operations: transfer.Copy}}
+	if !tcDataEvent(tt, platform.DataDragOver, Point{10, 10}, d) {
+		t.Fatal("the files were refused")
+	}
+	files[1] = "changed by the driver"
+	tt.Frame()
+	if !tcDataEvent(tt, platform.DataDragOver, Point{150, 10}, d) {
+		t.Fatal("the second element refused the files")
+	}
+	tt.Frame()
+	want := []string{"/tmp/a.png", "/tmp/b.pdf"}
+	if len(a) != 2 || !slices.Equal(a[0].files, want) || !a[0].over || a[1].over {
+		t.Fatalf("a heard %v", a)
+	}
+	if len(b) != 1 || !slices.Equal(b[0].files, []string{"/tmp/a.png", "changed by the driver"}) || !b[0].over {
+		t.Fatalf("b heard %v", b)
+	}
+	if !slices.Equal(d.Offer.Files, []string{"/tmp/a.png", "changed by the driver"}) {
+		t.Fatalf("the driver's files are %v", d.Offer.Files)
+	}
+	tt.send(platform.SurfaceEvent{Kind: platform.DataDragLeave})
+	tt.Frame()
+	if len(b) != 2 || b[1].over {
+		t.Fatalf("b heard %v after the drag left", b)
+	}
+}

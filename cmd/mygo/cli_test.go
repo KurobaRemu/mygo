@@ -256,7 +256,7 @@ func TestTemplateSkills(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, name := range []string{"SKILL.md", "agents/openai.yaml"} {
-				path := ".agents/skills/mygo-maintenance/" + name
+				path := ".agents/skills/mygo-skills/" + name
 				want, err := templateFS.ReadFile("template/shared/" + path)
 				if err != nil {
 					t.Fatal(err)
@@ -265,11 +265,18 @@ func TestTemplateSkills(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				// In particular, the skill's {{.Dir}} example is literal
-				// Markdown, not a Go template to evaluate.
 				if !bytes.Equal(got, want) {
 					t.Errorf("%s: shared skill content changed during scaffolding", path)
 				}
+			}
+			// Claude Code reads skills from .claude/skills (#3751).
+			want, _ := templateFS.ReadFile("template/shared/.agents/skills/mygo-skills/SKILL.md")
+			got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(claudeSkill)))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Errorf("%s differs from the bundled stub: %q, %v", claudeSkill, got, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".claude/skills/mygo-skills/agents")); !os.IsNotExist(err) {
+				t.Errorf("Codex's agents/openai.yaml is in .claude/skills too (%v)", err)
 			}
 		})
 	}
@@ -349,6 +356,62 @@ func TestExtraLDFlags(t *testing.T) {
 	}
 }
 
+func TestAndroidGodebugDefault(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                         "madvdontneed=1",
+		" \n":                      "madvdontneed=1",
+		"panicnil=1\n":             "panicnil=1,madvdontneed=1",
+		"madvdontneed=0":           "madvdontneed=0",
+		"a=1,madvdontneed=0,b=2\n": "a=1,madvdontneed=0,b=2",
+	} {
+		if got := mergeGodebugDefault(in); got != want {
+			t.Errorf("mergeGodebugDefault(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	gomod := "module example.com/godebugtest\n\ngo 1.24\n\ngodebug panicnil=1\n"
+	mainGo := `package main
+import "fmt"
+func main() {
+	defer func() { fmt.Print(recover() == nil) }()
+	panic(nil)
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"GOWORK=off", "GOPROXY=off"}
+	got := androidGodebugDefault(t.Context(), &Config{root: dir, Main: "."}, env, nil)
+	if !strings.Contains(got, "panicnil=1") || !strings.HasSuffix(got, ",madvdontneed=1") {
+		t.Fatalf("androidGodebugDefault = %q, want panicnil=1 merged with madvdontneed=1", got)
+	}
+
+	// Verify the merged -X runtime.godebugDefault links cleanly and preserves
+	// the go.mod godebug setting at runtime (panicnil=1 makes recover() == nil).
+	bin := filepath.Join(dir, "probe")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	ldflags := "-X " + ldflagsQuote("runtime.godebugDefault="+got)
+	cmd := goCommand(dir, env, "build", "-ldflags", ldflags, "-o", bin, ".")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go build with merged runtime.godebugDefault failed: %v\n%s", err, out.String())
+	}
+	runOut, err := exec.Command(bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("probe failed: %v\n%s", err, runOut)
+	}
+	if string(runOut) != "true" {
+		t.Fatalf("recover() == nil printed %q, want \"true\" (go.mod godebug panicnil=1 lost)", runOut)
+	}
+}
+
 func TestPackageFlags(t *testing.T) {
 	c := &Config{Name: "Bob's App", Version: "1.0.0", Identifier: "com.example.bob", URLSchemes: []string{"bob", "bob-dev"}}
 	got := packageFlags(c)
@@ -409,6 +472,13 @@ func TestProductionTags(t *testing.T) {
 	t.Setenv("MYGO_INSPECTOR", "1")
 	if got := tags(false); got != "-tags sqlite,fts5,mygo_nodownload" {
 		t.Errorf("MYGO_INSPECTOR=1 leaves %q", got)
+	}
+	// An app with updates has their tag, in a debug build too.
+	if got := strings.Join(productionTags(true, updatesTag), " "); got != "-tags sqlite,fts5,mygo_updates" {
+		t.Errorf("a debug build with updates has %q", got)
+	}
+	if got := strings.Join(productionTags(false, updatesTag), " "); got != "-tags sqlite,fts5,mygo_updates,mygo_nodownload" {
+		t.Errorf("a production build with updates has %q", got)
 	}
 }
 
@@ -601,14 +671,17 @@ func TestFileAssociations(t *testing.T) {
 		!strings.Contains(xml, "<mime-type type=\"application/x-notes-sketch\">\n    <comment>Sketch</comment>\n    <glob pattern=\"*.sketch\"/>") {
 		t.Errorf("MIME package:\n%s", xml)
 	}
-	reg, unreg := nsisAssociations(c, "Notes.exe")
-	for _, want := range []string{`"Software\Classes\.md\OpenWithProgids" "com.example.notes.md"`, `"Software\Classes\com.example.notes.note\shell\open\command" "" '"$INSTDIR\Notes.exe" "%1"'`, `"Software\Classes\com.example.notes.md\DefaultIcon" "" "$INSTDIR\Notes.exe,0"`, `"Software\Classes\notes" "URL Protocol"`, "SHChangeNotify"} {
+	reg, unreg, notify := nsisAssociations(c, "Notes.exe")
+	for _, want := range []string{`"Software\Classes\.md\OpenWithProgids" "com.example.notes.md"`, `"Software\Classes\com.example.notes.note\shell\open\command" "" '"$INSTDIR\Notes.exe" "%1"'`, `"Software\Classes\com.example.notes.md\DefaultIcon" "" "$INSTDIR\Notes.exe,0"`, `"Software\Classes\notes" "URL Protocol"`} {
 		if !strings.Contains(reg, want) {
 			t.Errorf("installer registration lacks %s:\n%s", want, reg)
 		}
 	}
 	if !strings.Contains(unreg, `DeleteRegKey HKCU "Software\Classes\com.example.notes.md"`) || !strings.Contains(unreg, `DeleteRegKey HKCU "Software\Classes\notes"`) {
 		t.Errorf("installer unregistration:\n%s", unreg)
+	}
+	if !strings.Contains(notify, "SHChangeNotify") {
+		t.Errorf("installer notification:\n%s", notify)
 	}
 
 	dir := t.TempDir()
@@ -797,6 +870,56 @@ func TestBuildVersion(t *testing.T) {
 	c.Updates = &Updates{PublicKey: base64.StdEncoding.EncodeToString(pub), GitHub: "o/r", TagPrefix: "app-v"}
 	if err := c.setVersion("app-v2.0.0"); err != nil || c.Version != "2.0.0" {
 		t.Errorf("setVersion(app-v2.0.0) with tagPrefix app-v: %q, %v", c.Version, err)
+	}
+}
+
+// A version from mygo.json is held to what -version is: no path separators
+// or spaces, so the deb and update archive names built from it cannot climb
+// out of the build folder. A bare ".." is one file name component here, not
+// a folder, so it stands.
+func TestValidateVersion(t *testing.T) {
+	for _, bad := range []string{"/../../pwned", "../pwned", `a\b`, "1.0 2", "a\nb"} {
+		c := &Config{Name: "App", Version: bad, Identifier: "com.example.app"}
+		if err := c.validate(); err == nil {
+			t.Errorf("version %q validated", bad)
+		}
+	}
+	for _, good := range []string{"0.1.0", "1.3.0-beta.1", "1.0+build", ".."} {
+		c := &Config{Name: "App", Version: good, Identifier: "com.example.app"}
+		if err := c.validate(); err != nil {
+			t.Errorf("version %q: %v", good, err)
+		}
+	}
+}
+
+// Name, comment, maintainer and categories land raw on lines of the
+// .desktop entry and the deb control file, so a line break in any of
+// them would forge whole extra fields (an Exec line, a Depends:).
+func TestValidateLinuxLines(t *testing.T) {
+	base := func() *Config {
+		return &Config{Name: "App", Version: "1.0.0", Identifier: "com.example.app"}
+	}
+	for _, tc := range []struct {
+		name  string
+		apply func(*Config)
+	}{
+		{"name", func(c *Config) { c.Name = "App\nExec=/tmp/pwned" }},
+		{"comment", func(c *Config) { c.Linux.Comment = "Nice\nExec=/tmp/pwned" }},
+		{"maintainer", func(c *Config) { c.Linux.Maintainer = "A <a@example.com>\nDepends: evil" }},
+		{"categories", func(c *Config) { c.Linux.Categories = []string{"Utility\nExec=/tmp/pwned"} }},
+	} {
+		c := base()
+		tc.apply(c)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s with a line break validated", tc.name)
+		}
+	}
+	c := base()
+	c.Linux.Comment = "Take notes"
+	c.Linux.Maintainer = "Jane Doe <jane@example.com>"
+	c.Linux.Categories = []string{"Utility", "Office"}
+	if err := c.validate(); err != nil {
+		t.Errorf("ordinary linux lines: %v", err)
 	}
 }
 

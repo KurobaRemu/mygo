@@ -649,6 +649,21 @@ func TestResizeCursor(handle uintptr) string {
 	return ""
 }
 
+// TestNotifyActive has GTK tell again that the window is active or not
+// (notify::is-active), as GDK does on X11 when a popover's grab takes X's
+// focus from the window and gives it back.
+func TestNotifyActive(handle uintptr) {
+	var notify func(obj ptr, name *byte)
+	if !bind(libGObject, &notify, "g_object_notify") {
+		return
+	}
+	for _, w := range theBackend.windows {
+		if w.win == handle && !w.popover && !w.closed {
+			notify(w.win, cs("is-active"))
+		}
+	}
+}
+
 // TestUsePortalShortcuts makes global shortcuts bind through the XDG desktop
 // portal, as on Wayland, and reports whether the desktop offers it.
 func TestUsePortalShortcuts(on bool) bool {
@@ -752,6 +767,12 @@ func laidOut(w *window) {
 // window showing a web page, and without an X server.
 func TestClickSurface(handle uintptr, x, y float64) bool {
 	return clickSurface(handle, x, y, 1)
+}
+
+// TestMiddleClickSurface clicks (x, y), in DIPs, in a window showing
+// native UI with the middle mouse button, through XTEST.
+func TestMiddleClickSurface(handle uintptr, x, y float64) bool {
+	return clickSurface(handle, x, y, 2)
 }
 
 func clickSurface(handle uintptr, x, y float64, button uint32) bool {
@@ -1223,6 +1244,16 @@ func TestTitleButtonBoxes(handle uintptr) [][2]int {
 // reads only the targets that are MIME types. It is called off the main
 // thread, which answers; ok is false off X11.
 func TestX11Selection(target string) (targets []string, value []byte, ok bool) {
+	return testX11Selection("CLIPBOARD", target)
+}
+
+// TestX11Primary reads PRIMARY with a separate X11 connection.
+func TestX11Primary() (value []byte, ok bool) {
+	_, value, ok = testX11Selection("PRIMARY", "UTF8_STRING")
+	return value, ok
+}
+
+func testX11Selection(selection, target string) (targets []string, value []byte, ok bool) {
 	if !xlib.ok {
 		return nil, nil, false
 	}
@@ -1258,12 +1289,12 @@ func TestX11Selection(target string) (targets []string, value []byte, ok bool) {
 	defer closeDisplay(dpy)
 	win := createWindow(dpy, defaultRoot(dpy), 0, 0, 1, 1, 0, 0, 0)
 	defer destroyWindow(dpy, win)
-	clipboard, prop := internAtom(dpy, cs("CLIPBOARD"), false), internAtom(dpy, cs("MYGO_SELECTION"), false)
+	sel, prop := internAtom(dpy, cs(selection), false), internAtom(dpy, cs("MYGO_SELECTION"), false)
 	// get converts the selection to a target and returns the property's
 	// format and items, false where the owner refused.
 	get := func(t uint64) (format int32, data []byte, n uint64, ok bool) {
-		convert(dpy, clipboard, t, prop, win, 0) // CurrentTime
-		var event [24]uint64                     // XEvent
+		convert(dpy, sel, t, prop, win, 0) // CurrentTime
+		var event [24]uint64               // XEvent
 		for {
 			nextEvent(dpy, unsafe.Pointer(&event[0]))
 			if int32(event[0]) == 31 { // SelectionNotify
@@ -1522,4 +1553,65 @@ func TestHoldClipboardRead() (stop func()) {
 		stopped = true
 		testReadHeld, testSurfaceEvent = nil, nil
 	}
+}
+
+// TestAddUserCSS loads css at the user's priority, as GTK does the user's
+// gtk.css, and returns a function that removes it.
+func TestAddUserCSS(css string) (remove func()) {
+	display := gdkDisplayGetDefault()
+	provider := gtkCSSProviderNew()
+	gtkCSSProviderLoadFromString(provider, cs(css))
+	gtkStyleContextAddProviderForDisplay(display, provider, priorityUser)
+	return func() {
+		gtkStyleContextRemoveProviderForDisplay(display, provider)
+		gObjectUnref(provider)
+	}
+}
+
+// TestResolvedDark reports whether the window background GTK resolves is
+// dark, and whether it resolves one.
+func TestResolvedDark() (dark, ok bool) {
+	if !bindThemeColors() {
+		return false, false
+	}
+	return resolvedDark()
+}
+
+// hoverHooks are GTK's functions TestHoveredTitleButtonColor needs, which
+// nothing else does.
+var hoverHooks struct {
+	setState   func(w ptr, flags int32, clear bool)
+	unsetState func(w ptr, flags int32)
+	color      func(w ptr, rgba *[4]float32)
+}
+
+// TestHoveredTitleButtonColor returns the color, as 8-bit RGBA, that the
+// title button name over the page of a window with a hidden title bar
+// takes while the pointer is over it, and false without that button.
+func TestHoveredTitleButtonColor(handle uintptr, name string) ([4]uint8, bool) {
+	if hoverHooks.color == nil {
+		if !bind(libGTK, &hoverHooks.setState, "gtk_widget_set_state_flags") ||
+			!bind(libGTK, &hoverHooks.unsetState, "gtk_widget_unset_state_flags") ||
+			!bind(libGTK, &hoverHooks.color, "gtk_widget_get_color") {
+			hoverHooks.color = nil
+			return [4]uint8{}, false
+		}
+	}
+	const prelight = 1 << 1 // GTK_STATE_FLAG_PRELIGHT, as under the pointer
+	names, buttons := titleButtons(windowByHandle(handle))
+	for i, n := range names {
+		if n != name {
+			continue
+		}
+		var c [4]float32
+		hoverHooks.setState(buttons[i], prelight, false)
+		hoverHooks.color(buttons[i], &c)
+		hoverHooks.unsetState(buttons[i], prelight)
+		var rgba [4]uint8
+		for j, v := range c {
+			rgba[j] = uint8(math.Round(float64(v) * 255))
+		}
+		return rgba, true
+	}
+	return [4]uint8{}, false
 }

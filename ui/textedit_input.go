@@ -499,6 +499,38 @@ func (ed *textEdit) editKey(k KeyEvent) bool {
 		move(0)
 	case k.Key == KeyEnd && mods == Ctrl, mac && k.Key == KeyDown && mods == Super:
 		move(n)
+	case (k.Key == KeyUp || k.Key == KeyDown) && mods == word:
+		// By paragraphs, as the rich text editor (package richtext): up
+		// to the start of the caret's paragraph, or the one before's when
+		// it is there; down to its end, or the one after's, on macOS
+		// (AppKit's moveParagraphForwardAndModifySelection:), and to the
+		// start of the next elsewhere, as Windows' rich edit controls.
+		// An input's are its start and its end. A selection collapses to
+		// its edge on the arrow's side first.
+		at := ed.caret
+		collapse := a != b && !shift
+		if collapse {
+			at = b
+			if k.Key == KeyUp {
+				at = a
+			}
+		}
+		p := ed.paraOf(at)
+		s, e := ed.edges(p)
+		switch {
+		case k.Key == KeyUp && (at > s || collapse):
+			move(s)
+		case k.Key == KeyUp:
+			s, _ = ed.edges(max(p-1, 0))
+			move(s)
+		case !mac:
+			move(e + 1)
+		case at < e || collapse:
+			move(e)
+		default:
+			_, e = ed.edges(min(p+1, ed.count()-1))
+			move(e)
+		}
 	case ed.multi && mods == 0 && (k.Key == KeyUp || k.Key == KeyDown):
 		vertical = true
 		move(ed.vertical(k.Key))
@@ -769,11 +801,47 @@ func (ed *textEdit) pointer(ev PointerEvent) {
 	ed.dragStep()
 }
 
+func (ed *textEdit) canPastePrimary(Point) bool {
+	return ed.alive() && !ed.readOnly
+}
+
+func (ed *textEdit) pastePrimary(at Point, text string) {
+	if !ed.alive() || ed.readOnly || text == "" {
+		return
+	}
+	l, t, _, _ := ed.e.style(ed.id).edges()
+	ed.relayout()
+	x, y := at.X-l+ed.scrollX, at.Y-t+ed.scrollY
+	if !ed.multi {
+		y = 1
+	}
+	if ed.composing != "" {
+		ed.insert(ed.composing, false, 0, 0)
+		ed.relayout()
+	}
+	i := ed.indexAt(x, y)
+	ed.goal = false
+	ed.vis = visualSel{}
+	ed.anchor, ed.caret = i, i
+	if ed.onPaste != nil && ed.onPaste(text) {
+		ed.moved()
+		return
+	}
+	if s := ed.clean(text); s != "" {
+		ed.editSelection(s, editOther)
+	} else {
+		ed.moved()
+	}
+}
+
 // setSelection selects the runes from start to end, kept within the
 // text.
 // replaceText puts s in place of the runes from start to end as the
 // app's edit, a step of undo of its own (ReplaceText).
 func (ed *textEdit) replaceText(start, end int, s string) {
+	if !ed.alive() {
+		return
+	}
 	n := ed.n()
 	start, end = max(0, min(start, n)), max(0, min(end, n))
 	start, end = min(start, end), max(start, end)
@@ -795,7 +863,29 @@ func (ed *textEdit) replaceText(start, end int, s string) {
 	ed.maxLen, ed.readOnly = maxLen, ro
 }
 
+// carry takes the caret, the selection and the history of edits of the
+// editor from, which a Dynamic remade ed in place of, when both edit the
+// same value or buffer and have the same text: the user goes on typing
+// where they were, and undo takes back what they typed before.
+func (ed *textEdit) carry(from any) {
+	old, ok := from.(*textEdit)
+	if !ok || old == ed || !ed.alive() || old.multi != ed.multi || old.value != ed.value || old.buf != ed.buf ||
+		old.composing != "" || ed.buf == nil && old.text != ed.text || ed.buf != nil && old.bver != ed.bver {
+		return
+	}
+	n := ed.n()
+	ed.caret, ed.anchor = min(old.caret, n), min(old.anchor, n)
+	ed.vis = old.vis
+	ed.goal, ed.goalX = false, 0
+	ed.moved()
+	ed.hist = old.hist
+	old.hist = textHistory{}
+}
+
 func (ed *textEdit) setSelection(start, end int) {
+	if !ed.alive() {
+		return
+	}
 	ed.commitComposition()
 	ed.tx = false
 	n := ed.n()

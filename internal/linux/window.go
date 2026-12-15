@@ -80,6 +80,10 @@ type window struct {
 	// WebKit zooms by over the page's own zoom, and corners the radii,
 	// in its allocation's DIPs, its drawing is cut to (webview.go).
 	pageScale float64
+	// scaleZoom is the zoom a scale change nudged a web view's page by
+	// (cbSurfaceScale), to be restored once the page has repainted at
+	// the new scale; 0 when no nudge is in flight.
+	scaleZoom float64
 	corners   [4]float64
 	// controls are the title buttons over the page of a window with a
 	// hidden title bar (titlebar.go), in an overlay with the web view.
@@ -130,8 +134,12 @@ type window struct {
 	ignoreMouse bool
 	inputRegion []platform.Rect
 	// tlsRetry is the page to load again once WebKit finished its load
-	// that failed with a certificate the app allowed (auth.go).
-	tlsRetry string
+	// that failed with a certificate the app allowed, or was canceled
+	// with a connection whose certificate does not verify (auth.go).
+	// Another load in between forgets it. canceledLoads counts the latter
+	// until a page commits.
+	tlsRetry      string
+	canceledLoads int
 	// icon is the window's own icon, set on X11 (SetIcon).
 	icon []byte
 
@@ -149,6 +157,22 @@ type window struct {
 	requested     *platform.Rect
 	requestFrame  extents
 	requestInside bool
+	// placeAgain tells that requested holds where a window shown again
+	// was, which an X window manager may not keep: GDK sets the size hints
+	// anew without the position before it maps the window, and x11Mapped
+	// adds the position back only after the map. movedAgain tells that
+	// the window, mapped elsewhere, was asked to move there once more, and
+	// placedAt where the window manager had placed it (shownElsewhere).
+	placeAgain, movedAgain bool
+	placedAt               [][2]int32
+	// moveSerial is the serial of the move SetBounds asked the X server
+	// for last (askMove), and answered tells that an X configure notify
+	// came after the window manager took it: once the window has the size
+	// asked for, where it is then is the window manager's choice, which a
+	// window manager that places windows itself (Sway centers floating
+	// X11 windows) makes elsewhere than asked (placedByWM).
+	moveSerial uint64
+	answered   bool
 	// relayout tells that the window asks for its default size again once
 	// GTK has laid it out.
 	relayout bool
@@ -296,7 +320,9 @@ func (b *Backend) NewWindow(o *platform.WindowOptions, h platform.WindowHandler)
 	if o.Panel {
 		w.initPanel()
 	}
-	if o.FullScreen {
+	// A layer surface is never full screen, though a state saved by an
+	// earlier version may say so (stateChanged).
+	if o.FullScreen && !w.layer {
 		gtkWindowFullscreen(w.win)
 	} else if o.Maximized {
 		gtkWindowMaximize(w.win)
@@ -394,7 +420,9 @@ func (w *window) applyGeometry() {
 		gtkWidgetSetSizeRequest(w.win, minW, minH)
 	}
 	w.applyX11Hints(true)
-	if w.realized() && (w.maxW > 0 || w.maxH > 0 || w.aspect > 0) {
+	if w.realized() && (w.minW > 0 || w.minH > 0 || w.maxW > 0 || w.maxH > 0 || w.aspect > 0) {
+		// GTK 4.22 keeps a shown window's size when its size request
+		// grows: computeSize grows it.
 		gtkWidgetQueueResize(w.win)
 	}
 }
@@ -622,6 +650,7 @@ func (w *window) setBounds(r platform.Rect, inside bool) {
 		w.previous = [2]int32{w.width, w.height}
 		w.asked = w.asked[:0]
 	}
+	w.placeAgain = false
 	w.asked = append(w.asked, [2]int32{width, height})
 	w.requested, w.requestFrame, w.requestInside = &r, f, inside
 	// A window that shows takes a new default size, which GTK asks the
@@ -631,7 +660,7 @@ func (w *window) setBounds(r platform.Rect, inside bool) {
 	gtkWindowSetDefaultSize(w.win, width, height)
 	w.relayout = gtkWidgetGetWidth(w.win) == 0
 	if id := w.xid(); id != 0 {
-		xMove(id, int32(r.X), int32(r.Y))
+		w.askMove(id, int32(r.X), int32(r.Y))
 	}
 	if width == w.width && height == w.height && (!w.b.onX11 || w.atRequested()) {
 		w.requested = nil // there already
@@ -713,11 +742,32 @@ func (w *window) ContentBounds() platform.Rect {
 func (w *window) SetMinimumSize(s platform.Size) {
 	w.minW, w.minH = int32(s.Width), int32(s.Height)
 	w.applyGeometry()
+	w.keepLimits()
 }
 
 func (w *window) SetMaximumSize(s platform.Size) {
 	w.maxW, w.maxH = int32(s.Width), int32(s.Height)
 	w.applyGeometry()
+	w.keepLimits()
+}
+
+// keepLimits asks for a size within the window's limits when the window
+// shows outside them, keeping its top-left corner, as on macOS and
+// Windows: GTK 4 loses the size it grows a window to for its size request
+// when that comes before the window's first layout, which setBounds asks
+// for again (laidOut). A window maximized, tiled or in full screen keeps
+// its size.
+func (w *window) keepLimits() {
+	if w.popover || w.layer || !gtkWidgetGetMapped(w.win) || w.state&(stateMaximized|stateFullscreen|stateTiled) != 0 {
+		return
+	}
+	// Bounds are those asked for while the window does not have them yet.
+	b, f := w.Bounds(), w.frameExtents()
+	width, height := int32(b.Width)-f.left-f.right, int32(b.Height)-f.top-f.bottom
+	if cw, ch := w.constrain(width, height); cw == width && ch == height {
+		return
+	}
+	w.setBounds(b, w.requested != nil && w.requestInside)
 }
 
 func (w *window) SetAspectRatio(ratio float64) {
@@ -769,14 +819,15 @@ func unboundSizes() {
 	addHook(signal, 0, hook, 0, 0)
 }
 
-// computeSize bounds the size GTK computed for the window by its maximum
-// size and aspect ratio, which GTK 4 does not know. GdkToplevelSize, which
+// computeSize bounds the size GTK computed for the window by its minimum
+// size, which GTK 4.22 keeps a shown window from growing to, and its
+// maximum size and aspect ratio, which GTK 4 does not know. GdkToplevelSize, which
 // GDK hands its compute-size signal, has no getter of the size: its
 // fields are bounds_width, bounds_height, width, height, min_width,
 // min_height, then the shadow (is_valid, left, right, top, bottom).
 func (w *window) computeSize(size ptr) {
 	minW, minH, maxW, maxH := w.limits()
-	if maxW <= 0 && maxH <= 0 && w.aspect <= 0 {
+	if minW <= 0 && minH <= 0 && maxW <= 0 && maxH <= 0 && w.aspect <= 0 {
 		return
 	}
 	if w.state&(stateMaximized|stateFullscreen|stateTiled) != 0 {
@@ -932,7 +983,10 @@ func (w *window) willShow() {
 		return
 	}
 	w.framed = false // until the window manager frames it again
-	if w.requested == nil && w.b.windowManager(w.win) {
+	if !w.b.windowManager(w.win) {
+		return
+	}
+	if w.requested == nil {
 		b := w.Bounds() // what GTK asks for, while the window does not show
 		// The size it was made with, or had, unless it was made with
 		// that of its frame.
@@ -941,6 +995,7 @@ func (w *window) willShow() {
 		w.previous = [2]int32{w.width, w.height}
 		w.asked = w.asked[:0]
 	}
+	w.placeAgain, w.movedAgain = true, false
 }
 
 func (w *window) Hide() {
@@ -1266,11 +1321,15 @@ func (w *window) Center() {
 	b := w.Bounds()
 	area := platform.PrimaryWorkArea(screen{}.Displays())
 	x, y := area.X+(area.Width-b.Width)/2, area.Y+(area.Height-b.Height)/2
+	w.x, w.y = int32(x), int32(y)
 	if w.requested != nil {
 		// Bounds that GTK has not confirmed yet move with it.
 		w.requested.X, w.requested.Y = x, y
+		if id := w.xid(); id != 0 && !w.placeAgain {
+			w.askMove(id, int32(x), int32(y))
+			return
+		}
 	}
-	w.x, w.y = int32(x), int32(y)
 	if id := w.xid(); id != 0 {
 		xMove(id, int32(x), int32(y))
 	}
@@ -1292,8 +1351,14 @@ func (w *window) SetActiveAppearance(bool)        {}
 func (w *window) IgnoresMouseEvents() bool { return w.ignoreMouse }
 
 func (w *window) SetIgnoreMouseEvents(v bool) {
+	changed := w.ignoreMouse != v
 	w.ignoreMouse = v
 	w.applyInputShape()
+	// GTK can defer the new input region until the next frame. An idle
+	// layer surface may otherwise never commit the change.
+	if changed && w.layer && !w.closed {
+		gtkWidgetQueueDraw(w.win)
+	}
 }
 
 // shapesInput tells that the window has an input shape of MyGo's.
@@ -1760,6 +1825,11 @@ func (w *window) readDraggedFiles(drop ptr) {
 	}
 	w.draggedDrop = gObjectRef(drop)
 	w.dragged = nil
+	// A drag of the app's that native UI didn't begin is a page's, maybe an
+	// iframe's, which can name any file.
+	if drag := gdkDropGetDrag(drop); drag != 0 && dragSources[drag] == nil {
+		return
+	}
 	if !gdkContentFormatsContainMimeType(gdkDropGetFormats(drop), cs("text/uri-list")) {
 		return
 	}
@@ -1774,7 +1844,7 @@ func (w *window) readDraggedFiles(drop ptr) {
 var (
 	cbCloseRequest, cbDestroy, cbActive, cbSurfaceLayout, cbToplevelState ptr
 	cbComputeSize, cbDecorationLayout, cbCloseLater, cbWebEvent           ptr
-	cbWindowRealize, cbWindowMap, cbSurfaceScale                          ptr
+	cbWindowRealize, cbWindowMap, cbSurfaceScale, cbScaleZoom             ptr
 )
 
 func field[T any](p ptr, offset uintptr) T { return *at[T](p, offset) }
@@ -1811,7 +1881,7 @@ func initWindowCallbacks() {
 			connect(s, "notify::state", cbToplevelState, data)
 			connectAfter(s, "compute-size", cbComputeSize, data)
 		}
-		if s := w.gdkSurface(); s != 0 && w.surface != nil {
+		if s := w.gdkSurface(); s != 0 && (w.surface != nil || w.web != 0) {
 			connect(s, "notify::scale", cbSurfaceScale, data)
 		}
 		if w.untitled {
@@ -1830,9 +1900,29 @@ func initWindowCallbacks() {
 		}
 	})
 	cbSurfaceScale = purego.NewCallback(func(surface, pspec, data ptr) {
-		if w := b().window(data); w != nil && w.surface != nil {
-			w.surface.scaleChanged()
+		w := b().window(data)
+		if w == nil || w.closed {
+			return
 		}
+		if w.surface != nil {
+			w.surface.scaleChanged()
+			for _, v := range w.webViews {
+				v.nudgeZoom()
+			}
+			return
+		}
+		w.nudgeZoom()
+	})
+	// cbScaleZoom restores the zoom nudgeZoom changed once the page has
+	// painted at it, unless the zoom moved on in the meantime.
+	cbScaleZoom = purego.NewCallback(func(data ptr) int32 {
+		if w := b().window(data); w != nil && !w.closed && w.web != 0 && w.scaleZoom != 0 {
+			if webkitWebViewGetZoomLevel(w.web) == w.scaleZoom*1.001 {
+				webkitWebViewSetZoomLevel(w.web, w.scaleZoom)
+			}
+			w.scaleZoom = 0
+		}
+		return 0 // G_SOURCE_REMOVE
 	})
 	cbWindowMap = purego.NewCallback(func(widget, data ptr) {
 		w := b().window(data)
@@ -1871,6 +1961,12 @@ func initWindowCallbacks() {
 			return
 		}
 		if gtkWindowIsActive(w.win) {
+			// The keyboard stays with a flyout's popover that has it:
+			// on X11 its grab takes X's focus from the window and gives
+			// it back, which GDK tells as the window active again.
+			if w.flyoutHasKeyboard() {
+				return
+			}
 			w.h.Focused()
 			return
 		}
@@ -1926,8 +2022,12 @@ func (w *window) laidOut() {
 		rw, rh := int32(r.Width)-f.left-f.right, int32(r.Height)-f.top-f.bottom
 		switch {
 		case width == rw && height == rh:
-			if !w.b.onX11 || w.atRequested() {
+			switch {
+			case !w.b.onX11 || w.atRequested():
 				w.requested = nil
+			case w.placedByWM():
+				w.requested = nil
+				w.xMoved()
 			}
 		case width == w.previous[0] && height == w.previous[1]:
 			// A layout from before the window manager took the request.
@@ -1963,12 +2063,54 @@ func (w *window) atRequested() bool {
 	return ok && x-f.left == int32(r.X) && y-f.top == int32(r.Y)
 }
 
+// shownElsewhere takes the window manager's placing at x, y (its client's
+// origin) of a window shown again elsewhere than it was: the window is
+// asked once to move back, a move the window manager takes from a mapped
+// window. Until the window gets there, places the window manager gave it
+// before are its placing still; a place it never had is the user's, and
+// Bounds tells where the window is rather than where it never got.
+func (w *window) shownElsewhere(x, y int32) {
+	at := [2]int32{x, y}
+	switch {
+	case !w.movedAgain:
+		w.movedAgain = true
+		w.placedAt = append(w.placedAt[:0], at)
+		if id := w.xid(); id != 0 {
+			xMove(id, int32(w.requested.X), int32(w.requested.Y))
+		}
+	case slices.Contains(w.placedAt, at):
+	case len(w.placedAt) < 2:
+		w.placedAt = append(w.placedAt, at)
+	default:
+		w.requested, w.placeAgain = nil, false
+	}
+}
+
+// askMove asks X to move the window to (x, y) for the bounds requested
+// holds, and notes the request's serial (see moveSerial).
+func (w *window) askMove(id uint64, x, y int32) {
+	w.moveSerial, w.answered = xMove(id, x, y), false
+}
+
+// placedByWM reports whether the window manager placed a window that has
+// the size SetBounds asked for where it is, elsewhere than asked: it
+// answered the move, and a window manager that takes the move takes it
+// at the latest with the size, which X asks it for after the move.
+// Bounds then tells where the window is, as GTK 3 and Chromium take the
+// window manager's configure notify for the window's bounds.
+func (w *window) placedByWM() bool {
+	return w.b.onX11 && w.answered && !w.placeAgain
+}
+
 // xConfigured takes an X11 configure notify of the window, the window
 // manager's own (synthetic) once it framed and moved the window, or a
-// change of its frame.
-func (w *window) xConfigured(synthetic bool) {
+// change of its frame; serial is the notify's, 0 for a frame's change.
+func (w *window) xConfigured(synthetic bool, serial uint64) {
 	if synthetic {
 		w.framed = true
+	}
+	if serial != 0 && w.moveSerial != 0 && serial >= w.moveSerial {
+		w.answered = true
 	}
 	if r := w.requested; r != nil {
 		f := w.frameExtents()
@@ -1989,13 +2131,33 @@ func (w *window) xConfigured(synthetic bool) {
 				gtkWindowSetDefaultSize(w.win, rw, rh)
 			}
 		}
-		if rw, rh := w.size(); w.width == rw && w.height == rh && w.atRequested() {
+		rw, rh := w.size()
+		switch at := w.atRequested(); {
+		case at && w.width == rw && w.height == rh:
+			w.requested = nil
+		case at:
+			w.placeAgain = false
+		case synthetic && w.placeAgain:
+			if id := w.xid(); id != 0 {
+				if x, y, ok := xOrigin(id); ok {
+					w.shownElsewhere(x, y)
+				}
+			}
+		case w.width == rw && w.height == rh && w.placedByWM():
+			// Moved alone: a size GTK lays the window out at comes in
+			// laidOut.
 			w.requested = nil
 		}
 	}
 	if w.requested != nil {
 		return
 	}
+	w.xMoved()
+}
+
+// xMoved takes where X has the window, which no request holds: a move
+// tells it.
+func (w *window) xMoved() {
 	b := w.Bounds()
 	if int32(b.X) != w.x || int32(b.Y) != w.y {
 		w.x, w.y = int32(b.X), int32(b.Y)
@@ -2005,6 +2167,12 @@ func (w *window) xConfigured(synthetic bool) {
 
 // stateChanged takes the window's new GdkToplevelState.
 func (w *window) stateChanged(state uint32) {
+	// gtk4-layer-shell (1.1 and later) tells GTK that every layer surface
+	// is full screen. Panels and overlays never are: their bounds are
+	// their normal bounds, which StateKey saves.
+	if w.layer {
+		state &^= stateFullscreen
+	}
 	changed := state ^ w.state
 	w.state = state
 	if changed&stateIconified != 0 {

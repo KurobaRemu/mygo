@@ -57,6 +57,12 @@ list.ScrollTo(0, s.Start, ui.Smooth) // back to the top
 row.ScrollIntoView(ui.ScrollIntoViewOptions{Align: s.Center, Animation: &ui.Smooth})
 ```
 
+`NearestContainer` 只滚动元素外层最内侧的滚动容器，与 Web 的 `container: "nearest"` 一样，因此搜索面板可以显示匹配项，而不移动它外面的页面。外层容器保持原位，即使最内层容器没有可滚动的内容也是如此，并且外层容器仍可能裁剪该元素：
+
+```go
+hit.ScrollIntoView(ui.ScrollIntoViewOptions{Align: s.Center, NearestContainer: true})
+```
+
 ## 用代码滚动
 
 `Element.ScrollTo(x, y)` 把滚动容器滚动到其内容中的 `(x, y)`：立即滚动，或在给定动画时平滑滚动，期间的帧只做绘制。滚轮、手指或另一次 `ScrollTo` 会接管进行中的滚动；桌面要求减少动效时，立即滚动：
@@ -68,7 +74,7 @@ ui.ScrollView().Ref(&feed).Children(posts)
 ui.Button("Back to top").OnClick(func() { feed.ScrollTo(0, 0, ui.Smooth) })
 ```
 
-在 [List](list.md) 或 [GridView](grid-view.md) 上，`y` 是已知的行高算出的向下距离，同样可以平滑滚动。
+在 [List](list.md) 或 [GridView](grid-view.md) 上，`y` 是已知的行高算出的向下距离，同样可以平滑滚动。在 [TextArea](text-input.md#滚动文本) 上，它滚动文本，不移动光标。
 
 ## 保持位置
 
@@ -116,6 +122,7 @@ ui.ScrollView().FollowEnd().Children(func() {
 
 - `s.SnapMandatory` 总是停在某个位置：滚轮的一格、滚动按键和在滚动条轨道上的按下会前进到那个方向的下一个位置；触控板、手指和拖动的滑块在停稳或松开后滑到最近的位置。
 - `s.SnapProximity` 只在滚动停在离某个位置不到视图三分之一的地方时才停到那里。
+- `s.SnapPaged` 像 `s.SnapMandatory` 一样总是停在某个位置，而手指一次只前进一个位置，如同分页器（UIScrollView 的 `isPagingEnabled`、Android 的 `PagerSnapHelper`）：无论多快，一次轻扫都前进到那个方向的下一个位置，静止后松开的手指则停到最近的位置。适合一次滑动一张的照片或故事轮播。滚轮和触控板的滚动与 `s.SnapMandatory` 相同。
 
 ```go
 ui.Row().ScrollSnap(s.SnapMandatory).Style(s.Overflow(s.ScrollX), s.Gap(12), s.Padding(16)).Children(func() {

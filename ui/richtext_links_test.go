@@ -116,6 +116,32 @@ func TestRichTextLinksAccess(t *testing.T) {
 	}
 }
 
+// TestRichTextLinkRole: a link of a RichText told it is a button reads as
+// one, as an action among the words that a screen reader should call a
+// button; the others read as links, one given a role with states of its
+// own too, which a link's node does not tell.
+func TestRichTextLinkRole(t *testing.T) {
+	checks := 0
+	tt := NewTester(func() {
+		RichText(func() {
+			Text("Not verified. ")
+			Link("Check again", "").Role(RoleButton).Label("Check again: the claim").OnClick(func() { checks++ })
+			Text(" Read ")
+			Link("the guide", "https://example.com/guide")
+			Text(" ")
+			Link("Wrap", "").Role(RoleCheckBox).OnClick(func() {})
+		})
+	}, 400, 100)
+	tree := tt.Access()
+	again := accessNode(t, tree, platform.RoleButton, "Check again: the claim")
+	accessNode(t, tree, platform.RoleLink, "the guide")
+	accessNode(t, tree, platform.RoleLink, "Wrap")
+	tt.send(platform.SurfaceEvent{Kind: platform.AccessAction, ID: again.ID, Action: platform.AccessPress})
+	if checks != 1 {
+		t.Fatalf("pressing the button ran its OnClick %d times", checks)
+	}
+}
+
 // A press beside the links of a text that selects nothing goes to what holds
 // it, and one on a link to the link: the text took every press in its box,
 // so a song's row that named its artist in a link couldn't be clicked beside
@@ -138,5 +164,74 @@ func TestRichTextLinksLetPressesThrough(t *testing.T) {
 	tt.ClickAt(Point{r.X + 30, r.Y + r.H/2})
 	if rows != 1 || artists != 1 {
 		t.Fatalf("on the link: the row took %d, the link %d", rows, artists)
+	}
+}
+
+// TestRichTextLinkKeepsTheFocus: the link of a RichText with the
+// keyboard's focus keeps it as the paragraph makes its runs again, as a
+// Dynamic among them runs again, the words before it change or a Spans
+// before it gives more runs; the second span of a Spans keeps it too, and
+// a link disabled gives it up.
+func TestRichTextLinkKeepsTheFocus(t *testing.T) {
+	again, count, tokens, off := NewSignal(0), NewSignal(1), NewSignal(1), NewSignal(false)
+	tt := NewTester(func() {
+		Column().Children(func() {
+			Button("before")
+			RichText(func() {
+				Spans(func() []Span { return make([]Span, tokens.Get()) })
+				Textf("%d drafts, ", count)
+				Link("the guide", "https://example.com/guide")
+				DynamicOn(again.Get, func(int) {})
+				Text(" or ")
+				Spans([]Span{{Text: "one"}, {Text: "two"}}).OnClick(func() {}).Disabled(off)
+			}).Label("para")
+			Button("after")
+		})
+	}, 400, 200)
+	tn := tt.e.ext[tt.find("para")].widget.(*textNode)
+	link := func() string {
+		if !tt.Focused("para") || tn.fl < 0 || tn.fl >= len(tn.spans) {
+			return ""
+		}
+		return tn.spans[tn.fl].Text
+	}
+	tt.Focus("before")
+	tt.Key(0, KeyTab)
+	if got := link(); got != "the guide" {
+		t.Fatalf("Tab focused %q", got)
+	}
+	for _, c := range []struct {
+		what   string
+		change func()
+	}{
+		{"the Dynamic ran again", func() { again.Set(1) }},
+		{"the words before it changed", func() { count.Set(2) }},
+		{"the Spans before it gave more runs", func() { tokens.Set(2) }},
+	} {
+		c.change()
+		tt.Frame()
+		if got := link(); got != "the guide" {
+			t.Errorf("after %s: the focus is on %q, want the guide", c.what, got)
+		}
+	}
+	two := slices.IndexFunc(tn.spans, func(sp Span) bool { return sp.Text == "two" })
+	r := runBoxes(t, tt, "para", two)[0]
+	tt.ClickAt(Point{r.X + r.W/2, r.Y + r.H/2})
+	if got := link(); got != "two" {
+		t.Fatalf("a click on the Spans' second run focused %q", got)
+	}
+	again.Set(2)
+	tt.Frame()
+	if got := link(); got != "two" {
+		t.Errorf("after the Dynamic ran again: the focus is on %q, want two", got)
+	}
+	off.Set(true)
+	tt.Frame()
+	if got := link(); got != "" {
+		t.Errorf("the link with the focus disabled: the focus is on %q, want no link", got)
+	}
+	tt.Key(0, KeyTab)
+	if !tt.Focused("after") {
+		t.Error("Tab from the text did not leave it")
 	}
 }

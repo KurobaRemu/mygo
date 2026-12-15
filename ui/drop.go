@@ -61,7 +61,9 @@ func (el Element) OnDataDrop(options transfer.DropOptions, fn func(transfer.Drop
 
 // OnDataDragOver runs fn with the formats and operations offered while
 // data the element takes (OnDataDrop) is dragged over it, and with over
-// false as it leaves, or is dropped. Hovering reads none of the data.
+// false as it leaves, or is dropped. Hovering reads none of the data: the
+// paths of files dragged from other apps are in the offer's Files where
+// the system gives them before the drop.
 func (el Element) OnDataDragOver(fn func(offer transfer.Offer, over bool)) Element {
 	if t := el.dropTarget(); t != nil {
 		t.dataOver = fn
@@ -272,6 +274,7 @@ func (d *drops) edgeStep() {
 	} else if in := d.incoming; in != nil {
 		dd := *in
 		dd.Offer.Formats = slices.Clone(in.Offer.Formats)
+		dd.Offer.Files = slices.Clone(in.Offer.Files)
 		id, _ := d.dataTarget(d.inAt, &dd)
 		d.setDataOver(id, &dd)
 	}
@@ -305,7 +308,7 @@ func (d *drops) record(id nodeID) *dropRecord {
 		delete(d.targets, id)
 		return nil
 	}
-	if n.flags&flagDisabled != 0 {
+	if d.e.disabledIn(id, 0) {
 		return nil
 	}
 	return r
@@ -319,6 +322,9 @@ func (d *drops) at(p Point, ok func(*dropRecord) bool) (nodeID, *dropRecord) {
 		return 0, nil
 	}
 	for id := e.deepHit(p); id != 0; id = e.n(id).parent {
+		if e.n(id).flags&flagDisabled != 0 {
+			return 0, nil
+		}
 		if r := d.record(id); r != nil && ok(r) {
 			return id, r
 		}
@@ -406,6 +412,7 @@ func (d *drops) dataDrag(ev platform.SurfaceEvent) bool {
 	entered := id != d.dataOver
 	in := *dd
 	in.Offer.Formats = slices.Clone(dd.Offer.Formats)
+	in.Offer.Files = slices.Clone(dd.Offer.Files)
 	d.setDataOver(id, &in)
 	if dd.Local != nil && r != nil && r.takesValue(dd.Local) {
 		d.moved(r, dd.Local, p, entered)
@@ -436,6 +443,7 @@ func (d *drops) setDataOver(id nodeID, in *platform.DataDragEvent) {
 		if r.dataOver != nil {
 			offer := dd.Offer
 			offer.Formats = slices.Clone(offer.Formats)
+			offer.Files = slices.Clone(offer.Files)
 			d.e.handle(func() { r.dataOver(offer, over) })
 		}
 	}

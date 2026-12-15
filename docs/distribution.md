@@ -89,12 +89,17 @@ Icon Composer `.icon`, the layered icon of macOS 26, which `mygo build`
 compiles with `actool` from Xcode 26 or later, with the `.icns` that
 `actool` renders from it in place of the PNG's. Building elsewhere, or when
 the compilation fails, skips the `.icon` with a message, and the app keeps
-the PNG's `.icns`. `mygo dev` shows the `.icns`.
+the PNG's `.icns`.
 
 `macos.icon` can also be an `.icns` of your own, which the app gets in place
 of the one rendered from the PNG: for an icon drawn per size, such as a
 closer crop for 16 and 32 points, made with `iconutil` from an `.iconset`.
-`mygo dev` still shows the PNG's.
+
+The development app of `mygo dev` on macOS shows `macos.icon` as the built
+app does, or its name with `-dev` (`AppIcon-dev.icon`, `Assets-dev.car`,
+`AppIcon-dev.icns`) beside it, when it exists, as Xcode's debug builds can
+have an icon of their own. `mygo dev` compiles a `.icon` when it starts and
+again when it changes.
 
 ```ts
 export default defineConfig({
@@ -518,6 +523,11 @@ adds a second copy of them to the Share menu. Once the built app has run,
 `pluginkit -m -i com.example.app.share` shows whether macOS found the
 extension.
 
+On iOS, app extensions — a WidgetKit widget, an ActivityKit Live Activity's
+widget or a Network Extension's packet tunnel — are flat bundles in the
+app's `PlugIns/`, each with a provisioning profile of its own. They go in
+[`ios.extensions`](mobile/building.md#app-extensions).
+
 ### The Mac App Store
 
 App Review may reject an app that uses private API. MyGo reaches a few of
@@ -766,6 +776,42 @@ and WebKitGTK 6.0; `depends` adds more packages
 for each format (`deb`, `rpm` and `arch`), or takes a list of Debian
 packages, as `["libnotify4"]`, mapped to the Arch Linux and
 RPM packages MyGo knows.
+A package the app imports can name the Linux packages it needs itself, in
+the `linux` key of its `mygo-plugin.json`, beside its sources:
+
+```json
+{
+  "linux": {
+    "depends": {
+      "deb": ["gstreamer1.0-plugins-base"],
+      "rpm": ["gstreamer1-plugins-base"],
+      "arch": ["gst-plugins-base"]
+    },
+    "recommends": {
+      "deb": ["gstreamer1.0-libav"],
+      "rpm": ["gstreamer1-plugin-libav"],
+      "arch": ["gst-libav: h.264 and aac"]
+    }
+  }
+}
+```
+
+The packages of each format are named exactly, as `linux.depends` names
+them, and only the object form is taken: a package author knows the names
+of the packages of each format. The app depends on what its packages
+depend on (the `Depends:` of the Debian package, the requirements of the
+RPM, `depends` in the PKGBUILD) and recommends what they recommend (the
+`Recommends:` of the Debian package, the recommendations of the RPM,
+`optdepends` in the PKGBUILD); what the app itself depends on is not
+recommended too. The Arch Linux recommends may carry a reason after a
+colon, as the `optdepends` of a PKGBUILD do.
+
+Every app recommends the system keyring for its secrets (`libsecret-1-0`
+on Debian, `libsecret-1.so.0` on RPM, `libsecret` on Arch Linux), which
+most desktops have already. A tray icon needs no library: the app serves it
+on the session bus as a StatusNotifierItem, which the desktop's panel
+shows (KDE Plasma and most panels do; GNOME needs the AppIndicator
+extension, which Ubuntu ships).
 An app that shows no web page, in a window or a `ui.WebView`, as an app of
 [native UI](native.md), needs GTK alone: `webview: false` leaves WebKitGTK
 out of its packages, and out of what `install.sh` and `mygo doctor` (in the
@@ -837,6 +883,7 @@ the archive holds the original. Its fields come from the configuration:
 | `url` | `homepage` in package.json, else the repository of `updates.github` |
 | `license` | `license` in mygo.json, else in package.json, else `LicenseRef-custom` |
 | `depends` | `gtk4>=1:4.14` and, unless `linux.webview` is `false`, `webkitgtk-6.0`, then `linux.depends.arch`, or when `linux.depends` is a list of Debian packages, the Arch Linux packages of those MyGo knows, as `libnotify` of `libnotify4`; the build warns about a Debian package it knows no Arch Linux package for, and leaves it out |
+| `optdepends` | the packages the app recommends: those its own packages recommend, with the reason after a colon, and the system keyring |
 
 `-upload` leaves the PKGBUILD out: it packages the archive next to it, and
 every architecture has its own. Copy it, with the icons, next to the

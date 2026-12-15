@@ -86,6 +86,8 @@ export interface Config {
   main?: string;
   /** Where `mygo build` writes the builds, one directory per platform (default: `dist`). */
   out?: string;
+  /** Where the browser app is served, e.g. `/` or `/app/` (default: relative URLs). */
+  webBasePath?: string;
   /**
    * Where `mygo generate` writes the TypeScript client (default:
    * `src/mygo.ts` when package.json at the project root depends on
@@ -125,7 +127,7 @@ export interface Config {
   resourcesExclude?: string[];
   /** The URL schemes the app opens, such as `myapp` for `myapp://…`, which reach `App.OnOpenURL`. */
   urlSchemes?: string[];
-  /** The types of files the app opens, which reach `App.OnOpenFile`. */
+  /** The types of files the app opens, which reach `App.OnOpenFile`; on Android they also make the app a target of the Share sheet. */
   fileAssociations?: FileAssociation[];
   /**
    * The catalogs of the app's messages, which make the languages it ships.
@@ -164,9 +166,9 @@ export interface FileAssociation {
   ext: string[];
   /** What the files are, e.g. `"Markdown Document"`. */
   name?: string;
-  /** The MIME type of the files, by which Linux identifies them; the app defines an unregistered one (`x-`) (default: `application/x-<app>-<ext>`). */
+  /** The MIME type of the files, by which Linux and Android identify them; the app defines an unregistered one (`x-`) (default: `application/x-<app>-<ext>`). */
   mimeType?: string;
-  /** The app's role for the files on macOS (default: `"Editor"`). */
+  /** The app's role for the files on macOS and iOS (default: `"Editor"`). */
   role?: "Editor" | "Viewer";
 }
 
@@ -189,6 +191,10 @@ export interface UpdatesConfig {
   s3?: S3Config;
   /** The path of mygo-update.key; `MYGO_UPDATER_PRIVATE_KEY`, holding the key, takes precedence. */
   privateKey?: string;
+  /** Post-quantum public keys by algorithm, such as `ml-dsa-65` or `slh-dsa-sha2-128s` (`mygo keygen -algorithm`): updates are signed with each too, and apps built with them install only updates each signed. */
+  publicKeys?: Record<string, string>;
+  /** The paths of their private keys, by algorithm; `MYGO_UPDATER_PRIVATE_KEY_<ALGORITHM>`, as `MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65`, takes precedence. */
+  privateKeys?: Record<string, string>;
   /** A Markdown file whose `## <version>` section becomes the release notes (default: `CHANGELOG.md` when it exists). */
   changelog?: string;
   /** How many earlier versions get a delta update, a smaller download of what changed (default: `3`; `0` for none). */
@@ -221,7 +227,8 @@ export interface MacOSConfig {
    * an Icon Composer `.icon`, which builds compile on a Mac with Xcode 26 or
    * later and skip elsewhere. The `.icns` made from `icon` remains the
    * fallback. Or an `.icns` in place of the one made from `icon`, for an
-   * icon drawn per size.
+   * icon drawn per size. Beside it, the same name with `-dev`, as
+   * `AppIcon-dev.icon`, is the development app's, when it exists.
    */
   icon?: string;
   /** The oldest macOS the app runs on, 13.0 or later (default: `13.0`). */
@@ -371,21 +378,26 @@ export interface IOSConfig {
    * provisioning profile needs the capability Associated Domains.
    */
   associatedDomains?: string[];
+  /** A PNG for the dark Home Screen appearance on iOS 18 and later. Requires a default icon. */
+  darkIcon?: string;
+  /** A grayscale PNG for the tinted Home Screen appearance on iOS 18 and later. Requires a default icon. */
+  tintedIcon?: string;
   /** What the system shows while the app starts (default: the system background). */
   launchScreen?: IOSLaunchScreen;
   /** The app's `UIBackgroundModes`, as `audio`, `fetch` or `remote-notification`, with those its plugins ask for. */
   backgroundModes?: string[];
   /**
-   * App extensions built apart, as a Network Extension's packet tunnel built
-   * with Xcode, which the app carries in `PlugIns/`, each signed with its own
-   * provisioning profile before the app.
+   * App extensions built apart, as a WidgetKit widget, a Live Activity's
+   * widget or a Network Extension's packet tunnel built with Xcode, which
+   * the app carries in `PlugIns/`, each signed with its own provisioning
+   * profile before the app.
    */
   extensions?: IOSExtension[];
 }
 
 /** A prebuilt app extension of the iOS app. */
 export interface IOSExtension {
-  /** The `.appex`, whose identifier starts with the app's and a dot, as `com.example.app.tunnel`. */
+  /** The `.appex`, whose identifier starts with the app's and a dot, as `com.example.app.tunnel` or `com.example.app.widget`. */
   path: string;
   /** The profile to sign it with for `distribution`: its name, UUID or the path of a `.mobileprovision` (default: the installed profile that best fits its identifier and the distribution, with the app's certificate). */
   provisioningProfile?: string;
@@ -420,6 +432,15 @@ export interface AndroidConfig {
    * path, leaving the host's other pages to the browser.
    */
   appLinks?: string[];
+  /** Lists the app in Android's Share sheet for plain text and links. See `App.OnOpenShare`. */
+  receiveSharedText?: boolean;
+  /**
+   * Lets the app reach `localhost`, `127.0.0.1` and `::1` over plain http,
+   * which Android refuses before Android 16, for a server of its own on the
+   * loopback (default: false). Development builds always have it, and the
+   * dev server's host too.
+   */
+  cleartextLocalhost?: boolean;
   /** The launcher icon of Android 8.0 and later, which the launcher masks and moves. Without it, launchers show `icon` as it is. */
   adaptiveIcon?: AndroidAdaptiveIcon;
   /** The color of the screen the system shows while the app starts, as `#102030` (default: the theme's). */
@@ -460,6 +481,29 @@ export interface AndroidConfig {
    * activity under this name, the only one the launcher shows.
    */
   launcherAlias?: string;
+  /** Let the app supply the three-button navigation bar background on Android 10 and later (default: `false`). */
+  disableNavigationBarContrast?: boolean;
+  /**
+   * The banner of Android TV's launcher, a 320x180dp PNG or vector drawable
+   * (`.xml`): with it the app has an entry on a TV's launcher
+   * (LEANBACK_LAUNCHER), and needs no touchscreen.
+   */
+  tvBanner?: string;
+  /** The Gradle Wrapper the build runs, which downloads Gradle on the first build. */
+  gradle?: AndroidGradle;
+}
+
+/** The Gradle Wrapper. */
+export interface AndroidGradle {
+  /**
+   * The URL of a directory serving Gradle's distributions as
+   * `https://services.gradle.org/distributions` does, such as a regional
+   * mirror's or a repository manager's: the wrapper downloads the version
+   * MyGo builds with, `gradle-<version>-bin.zip`, from there.
+   */
+  mirror?: string;
+  /** How long the wrapper waits on that download, in milliseconds (default: `10000`). */
+  networkTimeout?: number;
 }
 
 /** An icon of two layers. */
@@ -477,7 +521,10 @@ export interface LinuxConfig {
   comment?: string;
   /** The categories of the desktop entry (default: `["Utility"]`). */
   categories?: string[];
-  /** Packages the app needs besides GTK and WebKitGTK, by package format or as Debian packages mapped to Arch Linux and RPM where MyGo knows them. */
+  /**
+   * Packages the app needs besides GTK and WebKitGTK, by package format or as Debian packages mapped to Arch Linux and RPM where MyGo knows them.
+   * The packages the app imports name the Linux packages they need in their manifests, which the build merges in.
+   */
   depends?: string[] | LinuxDepends;
   /**
    * `false` for an app that shows no web page, in a window or a `ui.WebView`,

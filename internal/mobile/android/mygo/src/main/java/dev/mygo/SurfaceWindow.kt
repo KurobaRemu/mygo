@@ -25,6 +25,24 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.roundToLong
+import kotlin.math.sin
+
+private fun stylusTilt(e: MotionEvent, pointer: Int, history: Int = -1): Pair<Long, Long> {
+    val tilt = if (history < 0) e.getAxisValue(MotionEvent.AXIS_TILT, pointer)
+        else e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointer, history)
+    val orientation = if (history < 0) e.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointer)
+        else e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointer, history)
+    // Android's tilt is the angle off the screen's normal, and orientation
+    // where the tip points, clockwise from up: the pen leans the other way,
+    // which is what Pointer Events' angles tell, as Chromium converts them.
+    val lean = sin(tilt)
+    val x = atan2(-sin(orientation) * lean, cos(tilt))
+    val y = atan2(cos(orientation) * lean, cos(tilt))
+    return Math.toDegrees(x.toDouble()).roundToLong() to Math.toDegrees(y.toDouble()).roundToLong()
+}
 
 /**
  * A window showing native UI, which Go draws with OpenGL ES into the
@@ -69,9 +87,9 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
     override val view: View get() = box
     private var native = 0L
     private var framePending = false
-    private val frame = Choreographer.FrameCallback {
+    private val frame = Choreographer.FrameCallback { frameTimeNanos ->
         framePending = false
-        Go.send(Event.frame(wid))
+        Go.send(Event.frame(wid, frameTimeNanos / 1e9))
     }
 
     /** Whether Go presented a frame on the surface since it was made or resized (FirstFrame). */
@@ -544,7 +562,13 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
         override fun onHoverEvent(e: MotionEvent): Boolean {
             val d = density
             val phase = if (e.actionMasked == MotionEvent.ACTION_HOVER_EXIT) "cancel" else "move"
-            Go.send(Event.touch(wid, 0, phase, "mouse", e.x / d, e.y / d, 0.0, 0, e.eventTime / 1000.0))
+            val kind = when (e.getToolType(0)) {
+                MotionEvent.TOOL_TYPE_STYLUS -> "pen"
+                else -> "mouse"
+            }
+            val (tiltX, tiltY) = if (kind == "pen") stylusTilt(e, 0) else 0L to 0L
+            val pressure = if (kind == "pen") e.getPressure(0).toDouble() else 0.0
+            Go.send(Event.touch(wid, 0, phase, kind, e.x / d, e.y / d, pressure, 0, e.eventTime / 1000.0, tiltX, tiltY, 0))
             return true
         }
 
@@ -563,18 +587,31 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             val d = density
-            fun send(i: Int, phase: String) {
-                val kind = when (e.getToolType(i)) {
-                    MotionEvent.TOOL_TYPE_MOUSE -> "mouse"
-                    MotionEvent.TOOL_TYPE_STYLUS -> "pen"
-                    else -> "touch"
+            fun kind(i: Int) = when (e.getToolType(i)) {
+                MotionEvent.TOOL_TYPE_MOUSE -> "mouse"
+                MotionEvent.TOOL_TYPE_STYLUS -> "pen"
+                else -> "touch"
+            }
+            fun send(i: Int, phase: String, history: Int = -1) {
+                val (tiltX, tiltY) = if (kind(i) == "pen") stylusTilt(e, i, history) else 0L to 0L
+                val time = if (history < 0) e.eventTime else e.getHistoricalEventTime(history)
+                Go.send(Event.touch(wid, e.getPointerId(i).toLong(), phase, kind(i), e.getX(i) / d, e.getY(i) / d,
+                    e.getPressure(i).toDouble(), e.buttonState.toLong().coerceAtLeast(1), time / 1000.0, tiltX, tiltY, 0))
+            }
+            // The moves the system batched into this one since the last
+            // frame, each at its own time, as VelocityTracker takes them:
+            // on a fast screen most of the finger's way.
+            fun sendHistory() {
+                for (h in 0 until e.historySize) for (i in 0 until e.pointerCount) {
+                    send(i, "move", h)
                 }
-                Go.send(Event.touch(wid, e.getPointerId(i).toLong(), phase, kind, e.getX(i) / d, e.getY(i) / d,
-                    e.getPressure(i).toDouble(), e.buttonState.toLong().coerceAtLeast(1), e.eventTime / 1000.0))
             }
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> send(e.actionIndex, "down")
-                MotionEvent.ACTION_MOVE -> for (i in 0 until e.pointerCount) send(i, "move")
+                MotionEvent.ACTION_MOVE -> {
+                    sendHistory()
+                    for (i in 0 until e.pointerCount) send(i, "move")
+                }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> send(e.actionIndex, "up")
                 MotionEvent.ACTION_CANCEL -> for (i in 0 until e.pointerCount) send(i, "cancel")
             }
@@ -593,7 +630,8 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
         }
 
         private fun key(code: Int, e: KeyEvent, down: Boolean): Boolean {
-            val name = keyNames[code] ?: e.unicodeChar.takeIf { it > 0 }?.let { String(Character.toChars(it)) } ?: return false
+            val keyChar = e.getUnicodeChar(e.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK).inv())
+            val name = keyNames[code] ?: keyChar.takeIf { it > 0 }?.let { String(Character.toChars(it)) } ?: return false
             var mods = 0L
             if (e.isShiftPressed) mods = mods or 1
             if (e.isCtrlPressed) mods = mods or 2
@@ -638,6 +676,7 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
                 "done" -> EditorInfo.IME_ACTION_DONE
                 else -> if (c.multiline) EditorInfo.IME_ACTION_NONE else EditorInfo.IME_ACTION_DONE
             }
+            if (c.keyboard == "ascii") info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_FORCE_ASCII
             if (c.multiline && c.returnKey.isEmpty()) info.imeOptions = info.imeOptions or EditorInfo.IME_FLAG_NO_ENTER_ACTION
             info.initialSelStart = c.selStart.toInt()
             info.initialSelEnd = c.selEnd.toInt()
@@ -1009,8 +1048,11 @@ class SurfaceWindow(context: Context, id: Long) : HostWindow(context, id) {
          */
         const val FIRST_FRAME_WAIT_MS = 4000L
 
+        // A TV remote's OK is DPAD_CENTER, as a game pad's A is once Go
+        // leaves it (the system's fallback): Enter, as Android's
+        // KeyEvent.isConfirmKey takes them both.
         private val keyNames = mapOf(
-            KeyEvent.KEYCODE_ENTER to "Enter", KeyEvent.KEYCODE_ESCAPE to "Escape", KeyEvent.KEYCODE_DEL to "Backspace",
+            KeyEvent.KEYCODE_ENTER to "Enter", KeyEvent.KEYCODE_DPAD_CENTER to "Enter", KeyEvent.KEYCODE_ESCAPE to "Escape", KeyEvent.KEYCODE_DEL to "Backspace",
             KeyEvent.KEYCODE_TAB to "Tab", KeyEvent.KEYCODE_SPACE to "Space", KeyEvent.KEYCODE_FORWARD_DEL to "Delete",
             KeyEvent.KEYCODE_MOVE_HOME to "Home", KeyEvent.KEYCODE_MOVE_END to "End", KeyEvent.KEYCODE_PAGE_UP to "PageUp",
             KeyEvent.KEYCODE_PAGE_DOWN to "PageDown", KeyEvent.KEYCODE_DPAD_LEFT to "ArrowLeft",

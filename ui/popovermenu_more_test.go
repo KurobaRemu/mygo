@@ -654,7 +654,7 @@ func TestPopoverMenuButtonPointer(t *testing.T) {
 // button, which pressing opens, drawn, on its first item, the button
 // expanded, the items in the menu with their places and states.
 func TestPopoverMenuButtonAccessibility(t *testing.T) {
-	a := &buttonMenuApp{drawnMenuApp: drawnMenuApp{sort: "Date", pinned: true}}
+	a := &buttonMenuApp{sort: "Date", pinned: true}
 	tt := NewTester(a.view, 400, 400)
 	n := accessNode(t, tt.Access(), platform.RoleMenuButton, "Actions")
 	if n.Actions&platform.ActionPress == 0 || n.States&platform.AccessFocusable == 0 || n.States&platform.AccessExpanded != 0 {
@@ -667,7 +667,8 @@ func TestPopoverMenuButtonAccessibility(t *testing.T) {
 	}
 	wantFocus(t, tt, "Open")
 	tree := tt.Access()
-	menu := accessNode(t, tree, platform.RoleMenu, "")
+	// The menu is named by its button, as ARIA's menu button pattern.
+	menu := accessNode(t, tree, platform.RoleMenu, "Actions")
 	open := accessNode(t, tree, platform.RoleMenuItem, "Open")
 	if open.PosInSet != 1 || open.SetSize != 5 || tree.Nodes[open.Parent].ID != menu.ID {
 		t.Errorf("Open: %+v", open)

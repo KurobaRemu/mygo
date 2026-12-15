@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"image"
 	"image/color"
 	"image/png"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -58,6 +62,9 @@ func TestMobileConfigValidate(t *testing.T) {
 		`{"android": {"adaptiveIcon": {"foreground": "a", "background": "#12"}}}`: "background",
 		`{"android": {"splash": "#12345g"}}`:                                      "splash",
 		`{"android": {"launcherAlias": ".MainActivity"}}`:                         "launcherAlias",
+		`{"android": {"tvBanner": "banner.jpg"}}`:                                 "tvBanner",
+		`{"android": {"gradle": {"mirror": "mirrors.example.com/gradle"}}}`:       "gradle.mirror",
+		`{"android": {"gradle": {"networkTimeout": -1}}}`:                         "gradle.networkTimeout",
 	} {
 		dir := t.TempDir()
 		writeBytes(t, filepath.Join(dir, jsonConfig), []byte(config))
@@ -69,7 +76,8 @@ func TestMobileConfigValidate(t *testing.T) {
 	writeBytes(t, filepath.Join(dir, jsonConfig), []byte(`{
 		"ios": {"associatedDomains": ["example.com", "webcredentials:example.com", "applinks:*.example.com?mode=developer"],
 			"launchScreen": {"background": "#102030"}, "backgroundModes": ["audio"]},
-		"android": {"appLinks": ["example.com", "*.example.org", "example.net/s", "example.net/open/app"], "splash": "#fff", "launcherAlias": "com.example.old.MainActivity",
+		"android": {"appLinks": ["example.com", "*.example.org", "example.net/s", "example.net/open/app"], "splash": "#fff", "launcherAlias": "com.example.old.MainActivity", "tvBanner": "tv.png", "cleartextLocalhost": true,
+			"gradle": {"mirror": "https://mirrors.example.com/gradle/", "networkTimeout": 60000},
 			"adaptiveIcon": {"foreground": "fg.png", "background": "#102030"}}
 	}`))
 	if _, err := loadConfig(dir); err != nil {
@@ -77,6 +85,37 @@ func TestMobileConfigValidate(t *testing.T) {
 	}
 	if got, err := parseHexColor("#1a2"); err != nil || got != [3]uint8{0x11, 0xaa, 0x22} {
 		t.Errorf("#1a2: %v, %v", got, err)
+	}
+}
+
+func TestGradleWrapperProperties(t *testing.T) {
+	host, err := fs.ReadFile(androidHost.Files, "gradle/wrapper/gradle-wrapper.properties")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := gradleWrapperProperties(host, AndroidGradle{}); !bytes.Equal(got, host) {
+		t.Errorf("without android.gradle:\n%s", got)
+	}
+	m := regexp.MustCompile(`distributionUrl=https\\://services\.gradle\.org/distributions/(gradle-[0-9.]+-bin\.zip)`).FindSubmatch(host)
+	if m == nil {
+		t.Fatalf("the host's distributionUrl is not services.gradle.org's:\n%s", host)
+	}
+	zip := string(m[1])
+	for _, mirror := range []string{"https://mirrors.example.com/gradle", "https://mirrors.example.com/gradle/"} {
+		got := string(gradleWrapperProperties(host, AndroidGradle{Mirror: mirror, NetworkTimeout: 60000}))
+		for _, line := range []string{
+			`distributionUrl=https\://mirrors.example.com/gradle/` + zip,
+			"networkTimeout=60000",
+			"distributionBase=GRADLE_USER_HOME",
+		} {
+			if !slices.Contains(strings.Split(got, "\n"), line) {
+				t.Errorf("%s: no %q in\n%s", mirror, line, got)
+			}
+		}
+	}
+	got := string(gradleWrapperProperties(host, AndroidGradle{Mirror: "https://example.com/a=b"}))
+	if !strings.Contains(got, `distributionUrl=https\://example.com/a\=b/`+zip+"\n") || !strings.Contains(got, "networkTimeout=10000\n") {
+		t.Errorf("escaped mirror, default timeout:\n%s", got)
 	}
 }
 
@@ -100,6 +139,57 @@ func TestAndroidManifestOfConfig(t *testing.T) {
 	if m := string(androidManifest(c, nil)); !strings.Contains(m, `android:theme="@style/`+androidSplashTheme+`"`) {
 		t.Errorf("no splash theme:\n%s", m)
 	}
+	// Plain http stays refused unless the app asks for the loopback.
+	if strings.Contains(m, "networkSecurityConfig") {
+		t.Errorf("a network security configuration without cleartextLocalhost:\n%s", m)
+	}
+	c.Android.CleartextLocalhost = true
+	if m := string(androidManifest(c, nil)); !strings.Contains(m, `android:networkSecurityConfig="@xml/`+androidNetworkSecurity+`"`) {
+		t.Errorf("no network security configuration:\n%s", m)
+	}
+}
+
+// Release builds reach the loopback over plain http only when asked;
+// development builds always do, and the dev server's host too.
+func TestAndroidCleartextHosts(t *testing.T) {
+	loopback := []string{"localhost", "127.0.0.1", "::1"}
+	for _, tc := range []struct {
+		name   string
+		a      Android
+		devURL string
+		want   []string
+	}{
+		{"release", Android{}, "http://192.168.1.5:5173", nil},
+		{"release, loopback", Android{CleartextLocalhost: true}, "http://192.168.1.5:5173", loopback},
+		{"dev, no dev server", Android{dev: true}, "", loopback},
+		{"dev, local dev server", Android{dev: true}, "http://localhost:5173", loopback},
+		{"dev, dev server on the network", Android{dev: true}, "http://192.168.1.5:5173", append(loopback, "192.168.1.5")},
+		{"dev, https dev server", Android{dev: true}, "https://dev.example.com", loopback},
+	} {
+		if got := tc.a.cleartextHosts(tc.devURL); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	if !devConfig(&Config{}).Android.dev {
+		t.Error("the development build's configuration is not dev")
+	}
+}
+
+func TestAndroidNetworkSecurity(t *testing.T) {
+	res := t.TempDir()
+	if err := writeAndroidNetworkSecurity(res, []string{"localhost", "::1"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(res, "xml", androidNetworkSecurity+".xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`<domain-config cleartextTrafficPermitted="true">`,
+		`<domain includeSubdomains="false">localhost</domain>`, `<domain includeSubdomains="false">::1</domain>`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("no %s in:\n%s", want, b)
+		}
+	}
 }
 
 // An app link with a path opens only that path in the app; the host's
@@ -113,6 +203,141 @@ func TestAndroidAppLinkPath(t *testing.T) {
 	} {
 		if !strings.Contains(m, want) {
 			t.Errorf("no %s in:\n%s", want, m)
+		}
+	}
+}
+
+func TestAndroidManifestFileAssociationsAreShareTargets(t *testing.T) {
+	without := string(androidManifest(&Config{}, nil))
+	for _, action := range []string{"android.intent.action.SEND", "android.intent.action.SEND_MULTIPLE"} {
+		if strings.Contains(without, action) {
+			t.Fatalf("unconfigured manifest has %s filter:\n%s", action, without)
+		}
+	}
+	c := &Config{Slug: "notes", FileAssociations: []FileAssociation{
+		{Ext: []string{"md", "markdown"}, MimeType: "text/markdown"},
+		{Ext: []string{"note"}},
+	}}
+	m := string(androidManifest(c, nil))
+	for _, want := range []string{
+		`<action android:name="android.intent.action.VIEW" />`,
+		`<action android:name="android.intent.action.SEND" />`,
+		`<action android:name="android.intent.action.SEND_MULTIPLE" />`,
+		`<data android:mimeType="text/markdown" />`,
+		`<data android:mimeType="application/x-notes-note" />`,
+	} {
+		if !strings.Contains(m, want) {
+			t.Errorf("configured manifest lacks %s:\n%s", want, m)
+		}
+	}
+}
+
+func TestAndroidManifestEscapesFileAssociationMIMEType(t *testing.T) {
+	m := androidManifest(&Config{FileAssociations: []FileAssociation{{MimeType: "text/a&b"}}}, nil)
+	if !strings.Contains(string(m), `android:mimeType="text/a&amp;b"`) {
+		t.Fatalf("manifest does not escape MIME type:\n%s", m)
+	}
+	var manifest struct {
+		XMLName xml.Name `xml:"manifest"`
+	}
+	if err := xml.Unmarshal(m, &manifest); err != nil {
+		t.Fatalf("manifest is not valid XML: %v\n%s", err, m)
+	}
+}
+
+func TestIOSDocumentTypes(t *testing.T) {
+	system := map[string]string{"md": "net.daringfireball.markdown", "markdown": "net.daringfireball.markdown", "json": "public.json"}
+	c := &Config{Slug: "notes", Identifier: "com.example.notes", FileAssociations: []FileAssociation{
+		{Ext: []string{"md", "markdown"}, Name: "Markdown", MimeType: "text/markdown"},
+		{Ext: []string{"note"}, Role: "Viewer"},
+		{Ext: []string{"Ab_c"}, MimeType: "application/vnd.example"},
+		{Ext: []string{"json"}},
+		{Name: "no extensions"},
+	}}
+	docs, exported, imported := iosDocumentTypes(c, func(ext string) string { return system[ext] })
+	want := []any{
+		map[string]any{"CFBundleTypeName": "Markdown", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Default",
+			"LSItemContentTypes": []any{"net.daringfireball.markdown"}},
+		map[string]any{"CFBundleTypeName": "NOTE file", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Default",
+			"LSItemContentTypes": []any{"com.example.notes.note"}},
+		map[string]any{"CFBundleTypeName": "AB_C file", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Default",
+			"LSItemContentTypes": []any{"com.example.notes.ab-c"}},
+		map[string]any{"CFBundleTypeName": "JSON file", "CFBundleTypeRole": "Editor", "LSHandlerRank": "Default",
+			"LSItemContentTypes": []any{"public.json"}},
+	}
+	if !reflect.DeepEqual(docs, want) {
+		t.Errorf("document types\n%#v\nwant\n%#v", docs, want)
+	}
+	wantExported := []any{map[string]any{
+		"UTTypeIdentifier": "com.example.notes.note", "UTTypeDescription": "NOTE file",
+		"UTTypeConformsTo": []any{"public.data", "public.content"},
+		"UTTypeTagSpecification": map[string]any{
+			"public.filename-extension": []any{"note"}, "public.mime-type": []any{"application/x-notes-note"}},
+	}}
+	if !reflect.DeepEqual(exported, wantExported) {
+		t.Errorf("exported types\n%#v\nwant\n%#v", exported, wantExported)
+	}
+	wantImported := []any{map[string]any{
+		"UTTypeIdentifier": "com.example.notes.ab-c", "UTTypeDescription": "AB_C file",
+		"UTTypeConformsTo": []any{"public.data", "public.content"},
+		"UTTypeTagSpecification": map[string]any{
+			"public.filename-extension": []any{"Ab_c"}, "public.mime-type": []any{"application/vnd.example"}},
+	}}
+	if !reflect.DeepEqual(imported, wantImported) {
+		t.Errorf("imported types\n%#v\nwant\n%#v", imported, wantImported)
+	}
+}
+
+func TestIOSInfoPlistFileAssociations(t *testing.T) {
+	if _, err := exec.LookPath("xcrun"); err != nil {
+		t.Skip("xcrun is not installed")
+	}
+	tt := &iosToolchain{sdkName: "iphoneos", minimumVersion: "17.0"}
+	info, err := tt.infoPlist(&Config{
+		Name: "Notes", Identifier: "com.example.notes", Version: "1.0",
+		FileAssociations: []FileAssociation{{Ext: []string{"md"}, Name: "Markdown", MimeType: "text/markdown"}},
+	}, "Notes")
+	if err != nil {
+		t.Skipf("iOS SDK is not installed: %v", err)
+	}
+	docs, _ := info["CFBundleDocumentTypes"].([]any)
+	if len(docs) != 1 {
+		t.Fatalf("document types %#v", info["CFBundleDocumentTypes"])
+	}
+	if types := docs[0].(map[string]any)["LSItemContentTypes"]; !reflect.DeepEqual(types, []any{"net.daringfireball.markdown"}) {
+		t.Errorf("Markdown documents are of types %#v", types)
+	}
+	if info["LSSupportsOpeningDocumentsInPlace"] != true {
+		t.Errorf("documents are not opened in place: %#v", info["LSSupportsOpeningDocumentsInPlace"])
+	}
+	if _, ok := info["UISupportsDocumentBrowser"]; ok {
+		t.Errorf("Info.plist unconditionally enables the document browser: %#v", info["UISupportsDocumentBrowser"])
+	}
+}
+
+// Text sharing alone registers only SEND. An existing text/plain file
+// association keeps its three actions without a second SEND filter.
+func TestAndroidManifestReceiveSharedText(t *testing.T) {
+	dir := t.TempDir()
+	writeBytes(t, filepath.Join(dir, jsonConfig), []byte(`{"android":{"receiveSharedText":true}}`))
+	c, err := loadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := string(androidManifest(c, nil))
+	if strings.Count(m, `android.intent.action.SEND"`) != 1 || strings.Count(m, `android:mimeType="text/plain"`) != 1 ||
+		strings.Contains(m, "android.intent.action.SEND_MULTIPLE") || strings.Contains(m, "android.intent.action.VIEW") {
+		t.Fatalf("unexpected text share filters:\n%s", m)
+	}
+	c.FileAssociations = []FileAssociation{
+		{Ext: []string{"txt"}, MimeType: "text/plain"},
+		{Ext: []string{"log"}, MimeType: "text/plain"},
+	}
+	m = string(androidManifest(c, nil))
+	for _, action := range []string{"VIEW", "SEND", "SEND_MULTIPLE"} {
+		want := `android:name="android.intent.action.` + action + `"`
+		if got := strings.Count(m, want); got != 1 {
+			t.Errorf("%s filters = %d, want 1\n%s", action, got, m)
 		}
 	}
 }
@@ -189,7 +414,7 @@ func TestAndroidIconsWithoutOne(t *testing.T) {
 // another of the same name there would clash with.
 func TestAndroidSplash(t *testing.T) {
 	res := t.TempDir()
-	if err := writeAndroidSplash(res, Android{Splash: "#102030"}); err != nil {
+	if err := writeAndroidTheme(res, Android{Splash: "#102030"}); err != nil {
 		t.Fatal(err)
 	}
 	read := func(name string) string {
@@ -273,6 +498,37 @@ func TestAndroidSplashDark(t *testing.T) {
 		writeBytes(t, filepath.Join(dir, jsonConfig), []byte(cfg))
 		if _, err := loadConfig(dir); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v", cfg, err)
+		}
+	}
+}
+
+func TestAndroidNavigationContrastIsAnOptInThemeAttribute(t *testing.T) {
+	c := &Config{Android: Android{DisableNavigationBarContrast: true}}
+	if m := string(androidManifest(c, nil)); !strings.Contains(m, `android:theme="@style/`+androidTransparentNavigationTheme+`"`) {
+		t.Fatalf("manifest does not opt into the navigation theme:\n%s", m)
+	}
+	c.Android.Splash = "#102030"
+	res := t.TempDir()
+	if err := writeAndroidTheme(res, c.Android); err != nil {
+		t.Fatal(err)
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(res, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	if s := read("values/mygo_navigation.xml"); strings.Contains(s, "enforceNavigationBarContrast") {
+		t.Errorf("the contrast attribute is unavailable before Android 10:\n%s", s)
+	}
+	if s := read("values-v29/mygo_navigation.xml"); !strings.Contains(s, `name="android:enforceNavigationBarContrast">false<`) {
+		t.Errorf("the navigation theme still enforces contrast:\n%s", s)
+	}
+	for _, version := range []string{"values", "values-v31"} {
+		if s := read(filepath.Join(version, "mygo_splash.xml")); !strings.Contains(s, `parent="`+androidTransparentNavigationTheme+`"`) {
+			t.Errorf("splash theme did not inherit contrast opt-in:\n%s", s)
 		}
 	}
 }
@@ -586,6 +842,43 @@ func TestAndroidLauncherAlias(t *testing.T) {
 	}
 }
 
+// A TV banner puts the app on Android TV's launcher; without one the
+// manifest is a phone's, as before.
+func TestAndroidTVBanner(t *testing.T) {
+	plain := string(androidManifest(&Config{}, nil))
+	for _, s := range []string{"leanback", "LEANBACK_LAUNCHER", "android:banner", "touchscreen"} {
+		if strings.Contains(plain, s) {
+			t.Errorf("manifest without a banner has %q", s)
+		}
+	}
+	c := &Config{Android: Android{TVBanner: "tv.xml"}}
+	m := string(androidManifest(c, nil))
+	for _, s := range []string{
+		`<uses-feature android:name="android.software.leanback" android:required="false" />`,
+		`<uses-feature android:name="android.hardware.touchscreen" android:required="false" />`,
+		`android:banner="@drawable/mygo_tv_banner"`,
+		`<category android:name="android.intent.category.LEANBACK_LAUNCHER" />`,
+		`<category android:name="android.intent.category.LAUNCHER" />`,
+	} {
+		if !strings.Contains(m, s) {
+			t.Errorf("no %s in:\n%s", s, m)
+		}
+	}
+	if strings.Index(m, "<uses-feature") > strings.Index(m, "<application") {
+		t.Errorf("uses-feature after <application>:\n%s", m)
+	}
+
+	dir := t.TempDir()
+	src := filepath.Join(dir, "Banner.XML")
+	writeBytes(t, src, []byte("<vector/>"))
+	if err := writeTVBanner(src, filepath.Join(dir, "res")); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "res", "drawable", "mygo_tv_banner.xml")); err != nil || string(b) != "<vector/>" {
+		t.Errorf("%q, %v", b, err)
+	}
+}
+
 // android.v1Signing reaches the host's Gradle build as a property, which
 // turns the JAR signature on for every signing config.
 func TestAndroidV1Signing(t *testing.T) {
@@ -683,6 +976,29 @@ func TestIOSIdentifier(t *testing.T) {
 		writeBytes(t, filepath.Join(dir, jsonConfig), []byte(`{"ios": {"identifier": "`+id+`"}}`))
 		if _, err := loadConfig(dir); err == nil || !strings.Contains(err.Error(), "ios.identifier") {
 			t.Errorf("%s: %v", id, err)
+		}
+	}
+}
+
+// With a launcherAlias, TV's launcher entry goes with the phone's to the
+// alias, so MyGoActivity keeps none and each launcher shows one entry.
+func TestAndroidTVBannerWithAlias(t *testing.T) {
+	m := string(androidManifest(&Config{Android: Android{TVBanner: "tv.png", LauncherAlias: "com.example.old.MainActivity"}}, nil))
+	alias := strings.Index(m, "<activity-alias")
+	if alias < 0 || strings.Count(m, "LEANBACK_LAUNCHER") != 1 || strings.Index(m, "LEANBACK_LAUNCHER") < alias {
+		t.Errorf("LEANBACK_LAUNCHER not in the alias alone:\n%s", m)
+	}
+}
+
+func TestAndroidManifestAllFilesAccessKeepsLegacyStorage(t *testing.T) {
+	if m := string(androidManifest(&Config{Android: Android{Permissions: []string{"CAMERA"}}}, nil)); strings.Contains(m, "requestLegacyExternalStorage") {
+		t.Fatalf("manifest without MANAGE_EXTERNAL_STORAGE asks for legacy storage:\n%s", m)
+	}
+	for _, p := range []string{"MANAGE_EXTERNAL_STORAGE", "android.permission.MANAGE_EXTERNAL_STORAGE"} {
+		m := string(androidManifest(&Config{Android: Android{Permissions: []string{p}}}, nil))
+		if !strings.Contains(m, `<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />`) ||
+			!strings.Contains(m, `android:requestLegacyExternalStorage="true"`) {
+			t.Fatalf("manifest of %s:\n%s", p, m)
 		}
 	}
 }

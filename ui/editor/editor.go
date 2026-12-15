@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"hash/maphash"
 	"math"
 	"slices"
 	"strconv"
@@ -32,16 +33,21 @@ type options struct {
 	tabSize             int
 	indent              IndentStyle
 	wrap                bool
+	wrapIndent          WrapIndent
 	wrapColumn          int
 	lineNumbers         LineNumbers
 	whitespace          Whitespace
 	wrapGuides          []int
 	indentGuides        bool
+	stickyScroll        bool
 	scrollPastEnd       bool
 	scrollMargin        int
 	autoClose           bool
+	noCommentAtEnd      bool
 	folding             bool
+	keepFoldMarkers     bool
 	activeLine          bool
+	bracketColors       bool // the brackets colored by their depth
 	cursorShape         CursorShape
 	fitContent          bool
 	placeholder         string
@@ -52,7 +58,9 @@ type options struct {
 	gutterMarks         []GutterMark
 	backgrounds         []LineBackground
 	textBgs             []TextBackground
+	semantic            []SemanticToken
 	diffBase            *Buffer
+	changeColumn        bool
 	onCompletion        func(CompletionRequest)
 	onHover             func(HoverRequest)
 	onDefinition        func(int)
@@ -69,7 +77,9 @@ type options struct {
 	decor decor
 	// noScrollbar draws no vertical scroll bar, as the old side of a split
 	// diff, whose sides share the new one's, though it keeps its room.
-	noScrollbar bool
+	// noScrollbarCarets draws no marks of the carets along the vertical
+	// bar (NoScrollbarCarets).
+	noScrollbar, noScrollbarCarets bool
 	// keepScrollbars shows the thumbs with the pointer away, and
 	// hideScrollbars shows no bars, nor keeps their room (KeepScrollbars,
 	// NoScrollbars). scrollbar is how the bars look (Scrollbar).
@@ -77,6 +87,9 @@ type options struct {
 	scrollbar                      ScrollbarStyle
 	// minDigits is how many digits the gutter has room for at least.
 	minDigits int
+	// gutterPad is the space after the gutter: zero uses the default,
+	// a negative value none.
+	gutterPad float32
 	// sharedScroll scrolls the sides of a split diff together.
 	sharedScroll *sharedScroll
 	// signs leaves room for a diff's + and - before the text.
@@ -88,9 +101,14 @@ type options struct {
 	// noDefinitionClick and noDefinitionLink are State's
 	// NoDefinitionClick and NoDefinitionLink.
 	noDefinitionClick, noDefinitionLink bool
+	// noCaretFind is DiffState's NoCaretFind.
+	noCaretFind bool
 }
 
-// sharedScroll is the vertical scroll several editors share.
+// sharedScroll is the vertical scroll several editors share: the sides of
+// a split diff scroll together, by the same distance. A side shorter than
+// the other, as the unaligned layout's, scrolls past its end through a
+// transparent tail.
 type sharedScroll struct {
 	y   float64
 	eds []*editor
@@ -105,11 +123,18 @@ func (s *sharedScroll) setX(x float32) {
 	}
 }
 
-func (s *sharedScroll) set(y float64) {
+// scrollMax is how far the editors scroll: as far as the one that
+// scrolls the furthest does.
+func (s *sharedScroll) scrollMax() float64 {
 	m := 0.0
 	for _, ed := range s.eds {
-		m = max(m, ed.scrollMax())
+		m = max(m, ed.naturalScrollMax())
 	}
+	return m
+}
+
+func (s *sharedScroll) set(y float64) {
+	m := s.scrollMax()
 	s.y = max(0, min(y, m))
 	for _, ed := range s.eds {
 		if ed.scrollY != s.y {
@@ -147,6 +172,9 @@ type lineLook struct {
 	bar                style.Color
 	stripes            bool   // the bar is striped, as deletions' are
 	sign               string // "+" or "-" in classic indicators
+	// edgeTop and edgeBottom are lines across the line, where the other
+	// side has lines the side lacks, as of an IDE's diff (unaligned).
+	edgeTop, edgeBottom style.Color
 }
 
 // diffRange is a range of a line's bytes a diff highlights.
@@ -243,8 +271,15 @@ type editor struct {
 	// it was bumped for.
 	changes    *reactive.Signal[uint64]
 	changedKey uint64
-	focused    bool // the editor and its window have the keyboard
-	blinkStart time.Time
+	// scrollChanges is bumped when the scroll offsets or visible line range
+	// change, for bindings reading ScrollY, ScrollX, MaxScrollX or
+	// VisibleLines (trackScroll), made as one does; scrollKey is what it
+	// was bumped for. Kept separate from changes so scrolling does not run
+	// bindings that only follow text or selections.
+	scrollChanges *reactive.Signal[uint64]
+	scrollKey     scrollSnapshot
+	focused       bool // the editor and its window have the keyboard
+	blinkStart    time.Time
 	// The retained view (mount.go): the window's context, the State, the
 	// editor's element, its overlay of carets and scroll bars, the rows of
 	// the lines in view and the layout that placed them last, what the
@@ -255,6 +290,13 @@ type editor struct {
 	// beforePlace and afterPlace are a diff's, around its side's Place.
 	beforePlace func(w, h float32)
 	afterPlace  func()
+	// beforeParts is a diff's, as its side's parts follow its state.
+	beforeParts func()
+	// minimaps are the minimaps mounted of the editor.
+	minimaps []*minimap
+	// sticky are the scope headers pinned to the top of the view, the
+	// outermost first (stickyLines).
+	sticky []int
 	// barsIn holds the bars in place of the editor's element: a diff's
 	// box over its side, above what it shows over its lines.
 	barsIn    ui.Element
@@ -361,13 +403,37 @@ type editor struct {
 
 // lastClip is what an editor last copied, which pasting its text in any
 // editor takes the pieces and lines of, as Zed keeps them with the
-// clipboard's text. Editors build on the main thread.
+// clipboard's text. It keeps the text's length and hash, not the text,
+// as Zed's clipboard on macOS does, so a large copy isn't held twice
+// for as long as nothing else is copied. Editors build on the main
+// thread.
 var lastClip clipboard
 
+var clipSeed = maphash.MakeSeed()
+
 type clipboard struct {
-	text   string
-	pieces []string
+	size   int    // the text's length
+	sum    uint64 // its hash, with clipSeed
+	pieces []int  // the pieces' lengths
 	lines  []bool // pieces copied as whole lines
+}
+
+// holds reports whether text is what was copied.
+func (c *clipboard) holds(text string) bool {
+	return c.pieces != nil && len(text) == c.size && maphash.String(clipSeed, text) == c.sum
+}
+
+// split cuts the text c holds into its pieces, which a newline joins
+// after each piece that isn't whole lines.
+func (c *clipboard) split(text string) []string {
+	pieces := make([]string, len(c.pieces))
+	for i, n := range c.pieces {
+		if i > 0 && !c.lines[i-1] {
+			text = text[1:]
+		}
+		pieces[i], text = text[:n], text[n:]
+	}
+	return pieces
 }
 
 type autoclose struct {
@@ -422,6 +488,8 @@ func (ed *editor) init(buf *Buffer, o options, t *ui.Theme) {
 	ed.theme = o.theme.resolve(t)
 	ed.view.setTheme(ed.theme)
 	ed.view.readOnly = o.readOnly
+	ed.view.bracketColors = o.bracketColors
+	ed.view.semantic.set(o.semantic)
 	if ed.view.buf != nil && ed.view.buf != buf {
 		ed.resetForBuffer()
 	}
@@ -513,7 +581,17 @@ func (ed *editor) wordChars() string {
 func (ed *editor) sync() {
 	f := &ed.find
 	searched := !f.stale && f.version == ed.view.version
-	ed.view.sync(func(cs []change) {
+	oldText, oldVersion, oldHLGen := ed.view.text, ed.view.version, ed.view.hlGen
+	var singleChange change
+	var singleOK bool
+	batches := 0
+	inLog := ed.view.sync(func(cs []change) {
+		batches++
+		if batches == 1 && len(cs) == 1 {
+			singleChange, singleOK = cs[0], true
+		} else {
+			singleOK = false
+		}
 		if ed.snippet != nil && !ed.snippet.moved(cs) {
 			ed.snippet = nil
 		}
@@ -567,6 +645,9 @@ func (ed *editor) sync() {
 	})
 	if searched && !f.stale {
 		f.version = ed.view.version
+	}
+	if inLog && singleOK {
+		ed.advanceBracketCache(oldText, oldVersion, oldHLGen, singleChange)
 	}
 	ed.sels = mergeSels(ed.sels)
 }
@@ -860,8 +941,17 @@ func (ed *editor) verticalMove(off int, goal float32, rows int) (int, float32) {
 	return l.start + l.fromDisp(dd), goal
 }
 
-// scrollMax returns how far the content scrolls down.
+// scrollMax returns how far the content scrolls down: as far as the
+// editors sharing its scroll do.
 func (ed *editor) scrollMax() float64 {
+	if s := ed.o.sharedScroll; s != nil {
+		return s.scrollMax()
+	}
+	return ed.naturalScrollMax()
+}
+
+// naturalScrollMax returns how far the editor's own content scrolls down.
+func (ed *editor) naturalScrollMax() float64 {
 	total := ed.view.heights.total()
 	if ed.o.scrollPastEnd {
 		return max(0, total-float64(ed.view.lineHeight))
@@ -971,16 +1061,22 @@ func (ed *editor) doReveal() {
 	h := float64(ed.viewH)
 	height := min(float64(cr.H), h)
 	margin := min(float64(ed.o.scrollMargin)*lh, max(0, (h-height)/2))
+	// Above, the headers pinned over the text take of the margin.
+	above := margin
+	if ed.o.stickyScroll && ed.o.decor == nil && !ed.o.fitContent {
+		pinned := float64(min(stickyRows, len(ed.scopeHeaders(line)))) * lh
+		above = max(above, min(pinned, max(0, (h-height)/2)))
+	}
 	switch mode {
 	case revealCenter:
 		if top < ed.scrollY || bottom > ed.scrollY+h {
 			ed.setScroll(top - (h-height)/2)
 		}
 	case revealTop:
-		ed.setScroll(top - margin)
+		ed.setScroll(top - above)
 	default:
-		if top-margin < ed.scrollY {
-			ed.setScroll(top - margin)
+		if top-above < ed.scrollY {
+			ed.setScroll(top - above)
 		} else if bottom+margin > ed.scrollY+h {
 			ed.setScroll(bottom + margin - h)
 		}
@@ -1051,7 +1147,7 @@ func (ed *editor) gutterWidth() float32 {
 	if ed.o.folding && ed.o.decor == nil {
 		w += v.lineHeight * 0.8
 	}
-	if ed.o.diffBase != nil {
+	if ed.o.diffBase != nil || ed.o.changeColumn {
 		w += 6
 	}
 	if len(ed.o.gutterMarks) > 0 && !ed.numbersOn() {

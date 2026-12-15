@@ -137,6 +137,22 @@ operation. Hovering advertises formats without reading bytes. Accepted
 representations are copied on drop; the resulting `transfer.Data` is safe
 to keep and read from a goroutine after the native session ends.
 
+Files dragged from other apps also offer their paths before the drop, in
+the `Files` of the offer `OnDataDragOver` hears, so a drop zone can show
+what it will do with them by their names or extensions, without reading
+them. macOS and Windows give the paths of files on disk; `Files` is nil
+on Linux, in browsers, for files promised but not written yet, and for
+drags from this app, whose data stays unread until it drops:
+
+```go
+ui.Box().
+	OnDataDragOver(func(offer transfer.Offer, in bool) {
+		images := in && len(offer.Files) > 0 && allImages(offer.Files)
+		hint.Set(images)
+	}).
+	OnDataDrop(transfer.DropOptions{Formats: []transfer.Format{transfer.FileList}}, importFiles)
+```
+
 ### Representations and lazy providers
 
 An item can offer alternative representations of the same content. Custom

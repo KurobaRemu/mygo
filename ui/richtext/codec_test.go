@@ -90,8 +90,11 @@ func TestParseForeignHTML(t *testing.T) {
 	}
 	// Whitespace collapses; scripts and styles are left out.
 	got = ParseHTML("<style>p{}</style><p>  a \n  b  </p><script>x()</script><p>c<br>d</p>")
-	if s := got.String(); s != "a b\nc\nd" {
+	if s := got.String(); s != "a b\nc"+string(LineSeparator)+"d" {
 		t.Fatalf("text %q", s)
+	}
+	if s := got.PlainText(); s != "a b\nc\nd" {
+		t.Fatalf("plain text %q", s)
 	}
 }
 
@@ -261,7 +264,7 @@ func TestCodecsSanitize(t *testing.T) {
 		t.Error(err)
 	}
 	// Another app's copy with the name of this one's is its own text.
-	encodeClip(NewText("my old copy"))
+	clipboardData(NewText("my old copy"))
 	if got, _ := decodeClip([]byte(`{"copy":"1","paragraphs":[{"runs":[{"text":"theirs"}]}]}`)); got.String() != "theirs" {
 		t.Errorf("pasted %q", got.String())
 	}
@@ -306,16 +309,17 @@ e\_mail vis{\v hid}ible\par alpha\cell beta\cell\row {\field{\*\fldinst HYPERLIN
 }
 
 // TestParseHTMLLineBreaks checks that a <br> breaks a line as browsers
-// break it: the last content of a block adds no line after it.
+// break it, with a LineSeparator in its paragraph: the last content of a
+// block adds no line after it.
 func TestParseHTMLLineBreaks(t *testing.T) {
 	for _, c := range []struct{ html, want string }{
 		{"<p>a</p><p></p><p>b</p>", "a\n\nb"},
 		{"<p>a</p><p><br></p><p>b</p>", "a\n\nb"},
 		{"<p><br></p><p>z</p>", "\nz"},
 		{"<p>a<br></p><p>z</p>", "a\nz"},
-		{"<p>a<br><br></p><p>z</p>", "a\n\nz"},
-		{"<p>a<br>b</p>", "a\nb"},
-		{"<p>a<br><br>b</p>", "a\n\nb"},
+		{"<p>a<br><br></p><p>z</p>", "a\u2028\nz"},
+		{"<p>a<br>b</p>", "a\u2028b"},
+		{"<p>a<br><br>b</p>", "a\u2028\u2028b"},
 		{"<p><b>a<br></b> </p><p>z</p>", "a\nz"},
 		{"<p>a<br></p><p></p><p>z</p>", "a\n\nz"},
 		{"<div>a</div><div><br></div><div>b</div>", "a\n\nb"},
@@ -325,7 +329,8 @@ func TestParseHTMLLineBreaks(t *testing.T) {
 		{"<h1>a<br></h1><p>z</p>", "a\nz"},
 		{"<h2><br></h2><p>z</p>", "\nz"},
 		{"<blockquote><p><br></p></blockquote><p>z</p>", "\nz"},
-		{"a<br>b<br>", "a\nb"},
+		{"a<br>b<br>", "a\u2028b"},
+		{"<p>a <br>  b</p>", "a\u2028b"},
 	} {
 		if got := ParseHTML(c.html).String(); got != c.want {
 			t.Errorf("%s: %q, want %q", c.html, got, c.want)
@@ -398,6 +403,7 @@ func TestHTMLUnderItem(t *testing.T) {
 		TextOf(p(item, ""), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x")),
 		TextOf(p(item, ""), p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "b")),
 		TextOf(p(ParagraphStyle{List: Bullets, Indent: 1}, "x"), p(under, "b")),
+		TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x := 1"), p(ParagraphStyle{CodeBlock: true}, "y")),
 	} {
 		html := in.HTML()
 		if got := ParseHTML(html); dump(got) != dump(in) {
@@ -415,5 +421,83 @@ func TestHTMLUnderItem(t *testing.T) {
 		if got := ParseHTML(html); dump(got) != dump(want) {
 			t.Errorf("%s reads\n%s want\n%s", html, dump(got), dump(want))
 		}
+	}
+}
+
+// Clipboard JSON omits paragraph IDs, while saving the same document
+// keeps them. Encoding one representation must not change the others.
+func TestCopySelectionFormats(t *testing.T) {
+	att := &Attachment{Name: "icon", Width: 12, Height: 8}
+	src := TextOf(Paragraph{Style: ParagraphStyle{ID: "keep"}, Runs: []Run{
+		{Text: "中文\u2028next", Attributes: Attributes{Italic: true}},
+		{Text: "\uFFFC", Attributes: Attributes{Attachment: att}},
+	}}, Paragraph{})
+	before, err := src.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := clipboardData(src)
+	for format, want := range map[transfer.Format]string{transfer.HTML: src.HTML(), transfer.Text: src.PlainText()} {
+		got, err := data.Read(format)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v, want %q", format, got, err, want)
+		}
+	}
+	raw, err := data.Read(Format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var other Text
+	if err := other.UnmarshalJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	if other.ParagraphStyleAt(0).ID != "" || other.String() != src.String() {
+		t.Fatal("unexpected clipboard text or paragraph ID")
+	}
+	if same, ok := decodeClip(raw); !ok || same.AttributesAt(7).Attachment != att {
+		t.Fatal("lost the original attachment")
+	}
+	after, err := src.MarshalJSON()
+	if err != nil || string(after) != string(before) || src.ParagraphStyleAt(0).ID != "keep" {
+		t.Fatal("copy changed the source")
+	}
+}
+
+// Cutting across paragraph boundaries must preserve the clipboard
+// snapshot through undo, redo and subsequent changes to the source.
+func TestCutSelectionSnapshot(t *testing.T) {
+	src := TextOf(
+		Paragraph{Runs: []Run{{Text: "abc"}}},
+		Paragraph{Runs: []Run{{Text: "中\u2028文", Attributes: Attributes{Italic: true}}}},
+		Paragraph{Runs: []Run{{Text: "xyz"}}},
+	)
+	doc := NewDocument(src)
+	tt, _ := richTester(t, doc)
+	doc.SetSelection(1, src.Len()-1)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyX)
+	if doc.Text().String() != "az" {
+		t.Fatal("unexpected cut result")
+	}
+	data := tt.ClipboardData()
+	doc.Undo()
+	if !doc.Text().Equal(src) {
+		t.Fatal("undo did not restore source")
+	}
+	doc.Redo()
+	if doc.Text().String() != "az" {
+		t.Fatal("redo did not restore cut")
+	}
+	doc.SetText(src.Format(0, src.Len(), func(a *Attributes) { a.Italic = false }))
+	raw, err := data.Read(Format)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := decodeClip(raw)
+	if !ok || got.String() != "bc\n中\u2028文\nxy" || !got.AttributesAt(3).Italic {
+		t.Fatalf("clipboard changed: %q", got.String())
+	}
+	if text, err := data.Read(transfer.Text); err != nil || string(text) != "bc\n中\n文\nxy" {
+		t.Fatalf("plain text %q: %v", text, err)
 	}
 }

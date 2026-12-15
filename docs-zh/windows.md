@@ -701,7 +701,7 @@ mygo.NewWindow(mygo.WindowOptions{
 })
 ```
 
-无论在窗口中还是在 [web view](ui/web-view.md) 中，其定时器都保持原有频率，其进程也保持可见页面的优先级。被覆盖的窗口的页面在 macOS 和 Windows 上也保留动画帧，但隐藏或最小化窗口的页面在 macOS 和 Linux 上仍会变为隐藏（`document.visibilityState`），Windows 上隐藏窗口的 web view 也是如此，那时它不绘制任何东西：必须继续的工作就用定时器来运行。
+无论在窗口中还是在 [web view](ui/web-view.md) 中，其定时器都保持原有频率，其进程也保持可见页面的优先级。被覆盖的窗口的页面在 macOS 和 Windows 上也保留动画帧，但隐藏或最小化窗口的页面在所有平台上仍会变为隐藏（`document.visibilityState`），不绘制任何东西：必须继续的工作就用定时器来运行。在 Windows 上，以 `Hidden` 创建的窗口在首次显示之前仍会绘制其页面，以便显示时立即呈现页面。
 
 | | |
 |---|---|
@@ -732,6 +732,33 @@ mygo.NewWindow(mygo.WindowOptions{
 | Windows | 其浏览器以 `--autoplay-policy=no-user-gesture-required` 运行 |
 
 在 Windows 上，与 [`ThrottlingOff`](#后台页面)一样，该参数属于 WebView2 环境，应用的所有页面共享它，并由第一个显示页面的窗口或 web view 创建：把选项给那一个。之后应用中的每个页面都可以无手势播放，保持 `AutoplayUserGesture` 的页面也一样；稍后再请求的页面已经太晚，日志会说明。在第一个窗口是原生 UI 的应用中，播放声音的页面所在的窗口通常就是第一个显示页面的窗口，给它选项就够了。第一个窗口就显示页面的应用，也要把选项给该窗口，或先创建要播放的页面。应用的两个进程必须一致，如同 `ThrottlingOff`。
+
+### 空闲页面
+
+应用可能在页面空闲时仍让它开着，因为重新打开很慢：隐藏窗口中的播放器在两首曲目之间仍把整个 Web 引擎留在内存里。在 Windows 上，应用无需关闭它就能降低它的开销。`SetMemoryTarget(mygo.MemoryLow)` 请求引擎归还页面尽可能多的内存；`Suspend` 暂停一个不显示的页面，如同浏览器让标签页休眠，而 `Resume` 让它恢复，所需时间少于重新加载：
+
+```go
+page := player.Page()
+// Its track ended.
+page.SetMemoryTarget(mygo.MemoryLow)
+// Minutes later, still idle.
+player.Hide()
+page.Suspend(func(err error) {
+	if err != nil {
+		log.Println("player stays awake:", err) // it shows, plays, or can't
+	}
+})
+// Before it plays again.
+page.Resume()
+page.SetMemoryTarget(mygo.MemoryNormal)
+```
+
+内存目标只是一个提示，在页面导航后仍然保留：页面继续运行。`Suspend` 停止页面的脚本、计时器和动画；它的 `done` 在主线程上运行，页面被暂停后（`IsSuspended`）得到 `nil`，否则得到原因：页面正在显示（窗口可见且未最小化，或者窗口的原生 UI 正显示该 [web view](ui/web-view.md)）、引擎让它保持唤醒（如同浏览器不让正在播放声音的标签页休眠），或平台不支持（`errors.ErrUnsupported`）。被暂停的页面在其窗口显示时、导航时以及调用 `Resume` 时唤醒；应用在再次需要页面之前（包括运行其脚本，`Eval`）调用 `Resume`。web view 的页面也有这些方法。
+
+| | 内存目标 | 暂停 |
+|---|---|---|
+| Windows | WebView2 的 `MemoryUsageTargetLevel`（`ICoreWebView2_19`）；在更旧的运行时上什么也不做 | WebView2 的 `TrySuspend`（`ICoreWebView2_3`），它只暂停不可见的 web view：隐藏或最小化窗口的页面就是不可见的（[后台页面](#后台页面)），以 `Hidden` 创建的窗口的页面则由 MyGo 先让其不可见，直到窗口显示或调用 `Resume`；在更旧的运行时上为 `errors.ErrUnsupported` |
+| macOS、Linux | 什么也不做：WebKit 没有针对页面的此类提示 | `errors.ErrUnsupported`：WebKit 没有暂停页面的 API，不过它会自行让隐藏窗口的页面变慢（[后台页面](#后台页面)） |
 
 ### 摄像头和麦克风
 
@@ -1012,6 +1039,7 @@ if err := mygo.Theme.SetGTKCSS(flatFrame); err != nil {
 ```
 
 - GTK 以用户的优先级（`GTK_STYLE_PROVIDER_PRIORITY_USER`）采用该样式表：其规则胜过主题的、MyGo 自己的以及用户的 `~/.config/gtk-4.0/gtk.css` 的规则。
+- 应用设定浅色或深色（`Theme.SetSource`），而用户的 `gtk.css` 的颜色属于另一种外观时（KDE 的 `colors.css` 就按桌面的配色为 Breeze 重新定义颜色），主题为应用的外观定义的颜色排在其上。外观一致时，桌面的颜色不变。用户的其他规则也不变，应用的样式表仍然优先。
 - 另一次调用会替换该样式表，如同切换应用主题，`""` 会移除它。无法解析的样式表会返回 GTK 的错误，并指出位置，先前设置的样式表会保留。
 - 可以从任何 goroutine 调用，也可以在 `App.Run` 之前调用：其他 goroutine 会等待 Run 加载样式表后再返回；主 goroutine 中设置的样式表则留待 Run 加载，由 Run 记录错误，因为届时原调用已经返回，无法再返回错误。
 - 页面和原生 UI 从不会看到它：MyGo 绘制它们，而页面有自己的 CSS。在 macOS、Windows 和浏览器中，它什么也不做并返回 nil。
@@ -1021,3 +1049,5 @@ if err := mygo.Theme.SetGTKCSS(flatFrame); err != nil {
 ## 原生访问
 
 `win.NativeHandle()` 返回原生窗口：macOS 上是 `NSWindow*`，Linux 上是 `GtkWindow*`，Windows 上是 `HWND`。它用于 MyGo 未覆盖的 API。在主线程上用 `mygo.RunOnMain` 调用原生 API。
+
+`win.Page().NativeHandle()` 返回显示页面的 web view：macOS 上是 `WKWebView*`，Linux 上是 `WebKitWebView*`，Windows 上是 `ICoreWebView2*`（手机和浏览器中为 0）。它用于 MyGo 未封装的功能，例如 WebView2 的 `CallDevToolsProtocolMethod`。它归 MyGo 所有：不要释放它，也不要在窗口关闭后继续使用。

@@ -463,7 +463,28 @@ func (w *window) placeEmbedded() {
 		// in windows of its own, as a select's options.
 		putBounds(w.controller, rect{int32(fx), int32(fy), int32(fx + width), int32(fy + height)})
 	}
-	comCall(w.controller, ctlPutIsVisible, boolArg(w.shown && !w.host.hidden))
+	w.putIsVisible()
+}
+
+// syncEmbeddedShown hides the web views of a host minimized, and shows
+// them again once it is restored, the keyboard back in the one that had
+// it.
+func (w *window) syncEmbeddedShown() {
+	for _, v := range w.webViews {
+		if v.controller == 0 || v.closed {
+			continue
+		}
+		if !w.seen() {
+			v.refocus = v.focused
+		}
+		v.putIsVisible()
+		if w.seen() && v.refocus {
+			v.refocus = false
+			if w.IsFocused() {
+				v.focusWebView()
+			}
+		}
+	}
 }
 
 // contentSize returns the pixel size of the content (an IDXGISwapChain1) shown
@@ -549,7 +570,7 @@ func (s *surface) forwardMouse(m uint32, wp, lp uintptr) bool {
 			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
 			s.tracking = true
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: x, Y: y, Mods: mods()})
+		s.mouseMoved(lp)
 	case wmLButtonDown, wmLButtonDblClk, wmRButtonDown, wmRButtonDblClk, wmMButtonDown, wmMButtonDblClk, wmXButtonDown, wmXButtonDblClk:
 		if s.webCapture == nil {
 			s.webCapture = v

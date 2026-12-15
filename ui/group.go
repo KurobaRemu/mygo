@@ -18,15 +18,33 @@ import "github.com/egoist/mygo/internal/scene"
 // subtree paints twice in a frame only as it comes to overlap or stops.
 
 // groupMark is how much of the scene there was as an element faded as a
-// group began to paint flat, to take back what it painted.
+// group began to paint, to take back what it painted.
 type groupMark struct {
 	ops, glyphs, stops, effects, words, wide int
+	canvases, topCanvases                    int
 }
 
 // groupMark returns where the scene is.
 func (p *Painter) groupMark() groupMark {
-	s := p.s
-	return groupMark{len(s.Ops), len(s.Glyphs), len(s.Stops), len(s.Effects), len(s.Words), len(s.Wide)}
+	s, top := p.s, p.topScene()
+	return groupMark{
+		ops:         len(s.Ops),
+		glyphs:      len(s.Glyphs),
+		stops:       len(s.Stops),
+		effects:     len(s.Effects),
+		words:       len(s.Words),
+		wide:        len(s.Wide),
+		canvases:    len(s.Canvases),
+		topCanvases: len(top.Canvases),
+	}
+}
+
+// topScene returns the frame's top scene, where Canvas.Draw appends canvases.
+func (p *Painter) topScene() *scene.Scene {
+	if p.e.painter.s != nil {
+		return p.e.painter.s
+	}
+	return p.s
 }
 
 // paintGroup paints id at (x, y), faded with what is inside it, as a
@@ -63,7 +81,7 @@ func (p *Painter) paintGroup(id nodeID, x, y float32) bool {
 	if flat || !over {
 		// What shows through the layer shows only flat; and apart, it
 		// paints flat now, as it shows faded each on its own.
-		p.takeBack(m)
+		p.takeBack(m, p.groupMark())
 		st.apart = true
 		p.flatten(id, st)
 		return false
@@ -80,6 +98,20 @@ func (p *Painter) flatten(id nodeID, st *effectState) {
 		p.e.forgetPaint(id)
 	}
 	st.img, st.bmp = nil, nil
+}
+
+// letGoOfLayers has the layers of x's node, which leaves, transient: its
+// group's (a page fading out as it leaves) and its Cache's or effect's.
+// The renderers then free their textures once frames stop showing them,
+// rather than once Go collects them, which its small heap may put off
+// for minutes while each holds a texture as large as the element.
+func letGoOfLayers(x *nodeExt) {
+	if x.fading != nil && x.fading.img != nil {
+		x.fading.img.Transient = true
+	}
+	if x.fx != nil && layerLetGo != nil {
+		layerLetGo(x.fx)
+	}
 }
 
 // dropGroup lets go of id's layer as a group, as it paints opaque or in
@@ -106,19 +138,34 @@ func (p *Painter) checkGroup(id nodeID, x, y float32, m groupMark) {
 	st.apart = false
 	// The layer's op, drawn in place of what it painted flat.
 	op := s.Ops[end.ops]
-	p.takeBack(m)
+	p.takeBack(m, end)
 	s.Ops = append(s.Ops, op)
 }
 
-// takeBack takes what was painted since m out of the scene. The canvases
-// it rendered stay in the list of those to render, which is harmless.
-func (p *Painter) takeBack(m groupMark) {
+// takeBack takes what was painted from m up to end out of the scene,
+// keeping canvases appended after end (as checkGroup's layer).
+func (p *Painter) takeBack(m, end groupMark) {
 	s := p.s
-	// What is taken back keeps no image alive.
+	// What is taken back keeps no image or canvas alive.
 	clear(s.Ops[m.ops:])
 	clear(s.Effects[m.effects:])
 	s.Ops, s.Glyphs, s.Stops = s.Ops[:m.ops], s.Glyphs[:m.glyphs], s.Stops[:m.stops]
 	s.Effects, s.Words, s.Wide = s.Effects[:m.effects], s.Words[:m.words], s.Wide[:m.wide]
+	s.Canvases = dropCanvases(s.Canvases, m.canvases, end.canvases)
+	if top := p.topScene(); top != s {
+		top.Canvases = dropCanvases(top.Canvases, m.topCanvases, end.topCanvases)
+	}
+}
+
+// dropCanvases removes cs[from:to], keeping entries after to, and clears the
+// vacated tail so discarded canvases are not kept alive.
+func dropCanvases(cs []*scene.Image, from, to int) []*scene.Image {
+	if from >= to {
+		return cs
+	}
+	n := copy(cs[from:], cs[to:])
+	clear(cs[from+n:])
+	return cs[:from+n]
 }
 
 // groupOps is how many operations painting something overlapping checks
@@ -158,6 +205,18 @@ func overlapping(s *scene.Scene, ops []scene.Op, clip scene.Rect) (over, flat bo
 	return over, flat
 }
 
+// blocksLayer reports whether op, of s, is a hole (a web view's) or an
+// effect reading its backdrop, which would not show through a layer.
+func blocksLayer(s *scene.Scene, op *scene.Op) bool {
+	switch op.Kind {
+	case scene.OpHole:
+		return true
+	case scene.OpEffect:
+		return int(op.Start) < len(s.Effects) && s.Effects[op.Start].Effect != nil && s.Effects[op.Start].Effect.Backdrop
+	}
+	return false
+}
+
 // eachPainted calls fn with the box each op of ops, of s, paints in, as
 // far as its bounds tell, within clip and the clips the ops push, until fn
 // returns false; and with hole for a hole (a web view's) or an effect
@@ -184,11 +243,8 @@ func eachPainted(s *scene.Scene, ops []scene.Op, clip scene.Rect, fn func(b scen
 			}
 			depth = max(depth, 0)
 			continue
-		case scene.OpHole:
-			hole = true
-			b = op.Transform.Bounds(op.Rect)
-		case scene.OpEffect:
-			hole = int(op.Start) < len(s.Effects) && s.Effects[op.Start].Effect != nil && s.Effects[op.Start].Effect.Backdrop
+		case scene.OpHole, scene.OpEffect:
+			hole = blocksLayer(s, op)
 			b = op.Transform.Bounds(op.Rect)
 		case scene.OpShadow:
 			b = op.Cast

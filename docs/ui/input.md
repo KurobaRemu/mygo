@@ -50,11 +50,23 @@ ui.Column().Style(cardStyle).Focusable().OnPointer(func(ev ui.PointerEvent) {
   the moves of a press tell the button pressing),
   `Clicks` (1 single, 2 double, …) and `Mods`. A canceled press
   (`PointerCancel`, for example when the system or a menu steals the
-  pointer) does not trigger `OnClick`. `Pointer` tells the device
+  pointer, or the element is disabled) does not trigger `OnClick`.
+  `Pointer` tells the device
   (`ui.PointerMouse`, `ui.PointerPen`, `ui.PointerTouch`) and `Pressure`
   how hard it presses, from 0 to 1: a pen's own pressure, 0.5 for a
   device that cannot tell, and 0 once released, as the web's
-  `PointerEvent.pressure`. Given to a widget that handles the pointer
+  `PointerEvent.pressure`. `Time` is when the sample was taken,
+  in milliseconds, with fractions, of the platform's monotonic clock:
+  compare it with the pointer's other samples, not with the time of day.
+  `TiltX` and `TiltY` say how a pen leans, from −90° to 90°, positive
+  toward the window's right and bottom, and `Twist` how far it is turned
+  clockwise around its axis, from 0° to 359°, as the web's `tiltX`,
+  `tiltY` and `twist`; each is 0 where the device does not tell it. The
+  points a system merges into one move between frames come as moves of
+  their own, oldest first, on Windows (a pen's), iOS, Android and in
+  browsers, so a stroke drawn through each of them stays smooth. A
+  `PointerCancel` has no time, pressure or angles.
+  Given to a widget that handles the pointer
   itself (a slider, a `Draggable`, a base), it runs before the widget's
   own handler, which still runs, as Base UI merges an app's handlers with
   its components': a slider given an `OnPointer` still drags. Of two
@@ -136,7 +148,9 @@ ui.Box().Style(s.Grow(1)).OnPointer(func(ev ui.PointerEvent) {
 Shift+Tab order. Moving focus with the keyboard draws the focus ring and
 scrolls enclosing scroll containers just enough to reveal the element.
 
-- `el.Focus()` moves keyboard focus to `el`.
+- `el.Focus()` moves keyboard focus to `el`. Its focus ring shows as the
+  last input left it, as with the web's `focus()`: after Tab or a key that
+  pressed a button, but not after a click.
 - `el.Focused()` reports whether `el` currently has focus; `el.FocusWithin()`
   reports whether `el` or a descendant has focus, and `el.FocusVisible()`
   whether `el` has it from the keyboard. Read in a binding, a memo or an
@@ -145,10 +159,21 @@ scrolls enclosing scroll containers just enough to reveal the element.
 - `el.OnFocus(func(in bool))` runs when `el` gains or loses focus.
 - `el.Disabled(v)` removes the element from focus and input while `v` is
   true.
-- Pressing Escape while an element has focus blurs it (if nothing handled
-  Escape first, such as an overlay closing).
+- An Escape that nothing handles (no overlay closes, no shortcut or
+  `OnKey` takes it) leaves the focus where it is, as in a browser, and
+  the next Tab goes on from it. To let go of the focus on Escape, as an
+  empty search field may, take Escape in its `OnKey` and set its
+  `FocusBind` signal to the zero value.
 - `el.Focus(ui.FocusOptions{PreventScroll: true})` moves the focus without
-  scrolling, as the web's `focus({preventScroll: true})`.
+  scrolling, as the web's `focus({preventScroll: true})`, and
+  `ui.FocusOptions{FocusVisible: true}` shows its ring even after a click,
+  as `focus({focusVisible: true})` does. Use it for focus that a gamepad or
+  a remote moved. The next click that moves the focus hides the ring.
+  `ui.FocusOptions{NoRing: true}` gives focus with no ring and no tooltip,
+  even when the last input was a key, as `focus({focusVisible: false})` does.
+  Use it when a pointer chooses where the keyboard continues from without
+  moving the focus itself: as it enters a row, or presses one with
+  `KeepFocus`. The next Tab shows the ring again.
 - `el.AutoFocus()` gives the element the focus once it shows, as HTML's
   `autofocus`: the first field of a form, the button of a dialog.
 - `el.TabStop(false)` takes the focus from a click or `Focus` while Tab
@@ -164,6 +189,11 @@ scrolls enclosing scroll containers just enough to reveal the element.
   text (a text field, an editor not read only). Shortcuts already leave
   it the keys that type; it guards an `OnKey` taking letters, as a list's
   type-ahead around a filter field.
+- `c.FocusInOverlay()` reports whether the focus is in an open overlay (a
+  menu, a popover or a dialog), and `c.FocusSelectsText()` whether it is on
+  text the user can select but not edit (a selectable text, a read-only
+  field or editor). An app that moves the focus after a click, as to the
+  control nearest to it, leaves it where either is true.
 
 ```go
 var search ui.Element
@@ -173,10 +203,12 @@ ui.Shortcut(ui.Cmd, ui.KeyK, func() { search.Focus() })
 
 `FocusGroup(o)` makes the focusable elements inside an element one Tab
 stop, as a toolbar's, a radio group's or a tab list's: Tab enters at the
-one focused last (in a radio group or a tab list, the one checked), the
-arrows of `o` (`ui.Horizontal`, `ui.Vertical`, or both) move among them,
-Home and End to the ends. Elements that take the arrows themselves, as a
-text input or a slider, keep them:
+one focused last, else at the radio button or tab chosen (never at a
+check box or a toggle that is on), else at the first; in a radio group or
+a tab list at the one checked first, and in a toolbar never at the one
+chosen. The arrows of `o` (`ui.Horizontal`, `ui.Vertical`, or both) move
+among them, Home and End to the ends. Elements that take the arrows
+themselves, as a text input or a slider, keep them:
 
 ```go
 ui.Row().Role(ui.RoleToolbar).Label("Format").FocusGroup(ui.Horizontal).Children(func() {
@@ -200,6 +232,28 @@ const (
 focus := ui.NewSignal(name)
 ui.TextInput(nameText).Label("Name").FocusBind(focus, name)
 ui.TextInput(emailText).OnSubmit(func() { focus.Set(none) }).Label("Email").FocusBind(focus, email)
+```
+
+A TV's remote, or a game pad, has arrows and OK but no pointer and no
+Tab. `ui.Current().SetSpatialFocus(true)` has the arrows move the focus
+by where the elements are, as Android TV does: to the nearest element
+that way that takes the focus or clicks (`OnClick`), in the dialog on
+top while one shows, and OK (Enter) clicks it. An arrow an element takes
+itself stays its own, as a slider's along it, those across it moving on;
+one with nothing that way scrolls, and the focus goes on to what comes
+into view. The focus shows, and stays on something: at the top start
+(left, or right in a window read right to left) as the window shows, and
+on the nearest element when the one with it goes away. A card that
+clicks gives way to the buttons in it, and moving into a `FocusGroup`
+lands where Tab would. A text input is one more stop: OK opens it for
+typing, with the on-screen keyboard, and Back (Escape) closes it. Back
+elsewhere keeps the focus where it is: it closes the dialog on top, or
+goes on to the system.
+
+```go
+if tv {
+	ui.Current().SetSpatialFocus(true)
+}
 ```
 
 ## Shortcuts
@@ -294,9 +348,10 @@ For custom scrollable or zoomable views (such as a chart or terminal):
 
 - `Element.OnScroll(func(ui.ScrollEvent) bool)` runs before enclosing
   scroll containers. `ScrollEvent` has `X`, `Y`, `DX`, `DY`, `Precise`
-  (true for touchpads, false for mouse wheel notches), `Momentum`, `Mods`,
-  and `Distance() (dx, dy float32)` (scaling non-precise notches by 40
-  DIPs). Return `false` to let enclosing scroll containers scroll.
+  (true for touchpads, false for mouse wheel notches), `Momentum`, `Phase`,
+  `Mods`, and `Distance() (dx, dy float32)` (scaling non-precise notches
+  by 40 DIPs). Return `false` to let enclosing scroll containers scroll.
+  `Phase` follows the fingers on a touchpad (see below).
 - `Element.OnPinch(func(ui.Pinch))` runs on touchpad or two-finger
   touchscreen pinches (`X`, `Y`, `Scale`, `Rotation`).
 

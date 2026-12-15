@@ -169,7 +169,7 @@ func matchSegments(pattern, name []string) bool {
 // validPattern reports whether p is a pattern of resourcesExclude:
 // segments that path.Match takes, or **, between single slashes.
 func validPattern(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, `\`) {
 			return false
 		}
@@ -853,15 +853,25 @@ func syncEntry(path, target, tmp string, info fs.FileInfo) error {
 			}
 		}
 		if err := renameResource(f.Name(), target); err != nil {
-			var link *os.LinkError
-			if errors.As(err, &link) {
+			if link, ok := errors.AsType[*os.LinkError](err); ok {
 				err = link.Err
 			}
-			return fmt.Errorf("%s changed, but %s cannot be replaced (%v): a program may have it open, such as one the app started", path, target, err)
+			return &resourceInUseError{path, target, err}
 		}
 		return nil
 	}
 	return fmt.Errorf("resource %s is not a regular file", path)
+}
+
+// resourceInUseError is a changed resource whose placed copy cannot be
+// replaced, as Windows keeps a file a program has open or runs.
+type resourceInUseError struct {
+	src, target string
+	err         error
+}
+
+func (e *resourceInUseError) Error() string {
+	return fmt.Sprintf("%s changed, but %s cannot be replaced (%v): a program may have it open, such as one the app started", e.src, e.target, e.err)
 }
 
 // copyResource copies a file or directory to dst like `cp -RH`: src itself

@@ -134,7 +134,14 @@ func (el Element) PassThrough[V BoolValue](v V) Element {
 				return
 			}
 			e.inputOf(id).pass = on
-			e.rehover()
+			if e.n(id).laid {
+				e.rehover()
+			} else {
+				// One just made is under the pointer once it laid out,
+				// as the frame rehovers: not in the body making it, where
+				// a tooltip showing at once would write in an owned scope.
+				e.moved++
+			}
 		})
 	}
 	return el
@@ -613,6 +620,12 @@ type overlayShortcut struct {
 //	ui.Overlay(func() {
 //		ui.Column().Style(panel).OverlayShortcut(0, ui.KeyEscape, func() { open.Set(false) }).Children(content)
 //	})
+//
+// An inert element, which ignores input and is hidden from assistive
+// technology (IgnoreInput and AccessHidden), or one inside it, gets none,
+// nor does an inert popover close on Escape: an overlay an app still
+// draws as it closes leaves the key to the one under it. A tooltip, which
+// ignores input alone, still takes it.
 func (el Element) OverlayShortcut(mods Modifiers, key Key, fn func()) Element {
 	id := el.node()
 	if id == 0 {
@@ -659,7 +672,7 @@ func (e *engine) overlayFor(list []*overlayShortcut, k KeyEvent) *overlayShortcu
 	floor := e.topModal()
 	if k.Key == KeyEscape {
 		for i := len(e.layers) - 1; i > floor; i-- {
-			if e.layers[i].flags&layerEscape != 0 && e.layers[i].dismiss != nil {
+			if e.layers[i].flags&layerEscape != 0 && e.layers[i].dismiss != nil && !e.inertTree(e.layers[i].root) {
 				floor = i
 				break
 			}
@@ -669,7 +682,9 @@ func (e *engine) overlayFor(list []*overlayShortcut, k KeyEvent) *overlayShortcu
 	for i := len(list) - 1; i >= 0; i-- {
 		s := list[i]
 		id := s.el.node()
-		if id == 0 || s.key != k.Key || s.mods != k.Mods || !e.shown(id) {
+		// An inert element, as an overlay still drawn as it closes, leaves
+		// the key to the overlay under it.
+		if id == 0 || s.key != k.Key || s.mods != k.Mods || !e.shown(id) || e.inertTree(id) {
 			continue
 		}
 		if at := e.layerIndex(id); at > bestAt && at >= floor {

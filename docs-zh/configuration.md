@@ -57,6 +57,7 @@ export default defineConfig({
 | `frontendDist` | | 构建后的前端目录，`mygo build` 把它嵌入应用；没有 `devUrl` 时，`mygo dev` 从磁盘提供它 |
 | `bindings` | `frontend/package.json` 依赖 `mygo-runtime` 时是 `frontend/src/mygo.ts`；否则根目录的 package.json 依赖它时是 `src/mygo.ts`；否则配置中有前端（`devUrl`、`devCommand`、`buildCommand` 或 `frontendDist`）时是 `mygo.ts`；没有前端的应用，例如[原生 UI](ui/README.md) 的应用，则没有 | `mygo generate` 写入 TypeScript 客户端的位置 |
 | `out` | `dist` | `mygo build` 写入构建产物的位置，每个平台一个目录 |
+| `webBasePath` | 相对 URL | `mygo dev -web` 和 `mygo build -platform web` 使用[路径路由](ui/navigation.md#浏览器历史记录)时提供浏览器应用的目录，如 `/` 或 `/app/` |
 
 它们如何配合，见[前端](frontend.md#页面如何加载)。新项目把 `out` 设为 `build`，以区别于 Vite 的 `dist`。
 
@@ -67,7 +68,7 @@ export default defineConfig({
 | `resources` | 复制到每个平台的应用中的文件和目录，与 `resources` 目录的内容放在一起，以各自的基名为名；见[资源](distribution.md#资源)，以及[平台资源](distribution.md#平台资源)，了解某个平台的文件 |
 | `resourcesExclude` | `resources` 目录中不放进应用的文件：它们在该目录中路径的模式，如 `["**/*.psd", "design"]`，其中 `**` 匹配任意数量的目录；Go 源文件总是被排除。见[排除文件](distribution.md#排除文件) |
 | `urlSchemes` | 应用打开的 URL 协议，例如 `myapp://…` 的 `myapp`，它们会传给 `App.OnOpenURL`；见[深度链接](app.md#深度链接) |
-| `fileAssociations` | 应用打开的文件类型，它们会传给 `App.OnOpenFile`；见[文件关联](app.md#文件关联) |
+| `fileAssociations` | 应用打开的文件类型，它们会传给 `App.OnOpenFile`；在 Android 上也会让应用成为分享面板的目标；见[文件关联](app.md#文件关联) |
 
 每个文件关联有：
 
@@ -179,6 +180,7 @@ export default defineConfig({
 | `keystore` | 调试密钥 | 存放为发布构建签名的上传密钥的密钥库，密码来自 `MYGO_ANDROID_KEYSTORE_PASSWORD` 和 `MYGO_ANDROID_KEY_PASSWORD` |
 | `keyAlias` | | 上传密钥在密钥库中的别名 |
 | `appLinks` | | 应用打开其链接的域名，如 `example.com`，或域名加应用只打开的那一个路径，如 `example.com/s` |
+| `receiveSharedText` | `false` | 让应用出现在 Android 的纯文本和链接（`text/plain`）分享面板中，由 [`App.OnOpenShare`](app.md#在-android-上接收分享的文本) 接收 |
 | `adaptiveIcon` | | 启动器的分层图标：`foreground`，一个正方形 PNG，以及 `background`，一种颜色 |
 | `splash` | 主题的颜色 | 应用启动时显示的颜色，如 `#102030` |
 | `splashDark` | `splash` | 系统处于深色模式时，应用启动时显示的颜色 |
@@ -187,6 +189,7 @@ export default defineConfig({
 | `abis` | 全部三种 | 应用构建的目标 ABI，如 `arm64`、`arm` 或 `amd64`：用于只为部分 ABI 提供预构建库的原生模块，例如可执行文件（见[可执行文件](mobile/building.md#可执行文件)） |
 | `v1Signing` | `false` | 同时用 JAR 签名（v1）为 APK 签名，有些手机的安装程序仍要求这种签名 |
 | `launcherAlias` | | 启动器入口的完整类名，如 `com.example.app.MainActivity`，用于替换一个启动 activity 用这个名字的应用：启动器上的图标和固定的快捷方式得以保留。入口是 MyGo 的 activity 的 activity-alias，启动器只显示它一个 |
+| `tvBanner` | | Android TV 启动器上的横幅，320x180dp 的 PNG 或矢量图（`.xml`）：设了它，应用会出现在电视的启动器上，也不再要求触摸屏 |
 
 见[为手机构建和发布](mobile/building.md)。
 

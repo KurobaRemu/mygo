@@ -144,29 +144,29 @@ func (s *surface) RefreshRate() float64 { return s.refresh }
 // for it off the main thread and draws once it is (FrameNow), rather than
 // block Go's main thread most of a refresh, while the fingers that move
 // meanwhile wait for it.
-func (s *surface) frame() {
+func (s *surface) frame(at float64) {
 	s.pending = false
-	s.draw(true)
+	s.draw(true, at)
 }
 
 // FrameNow draws a frame at once, for one a refresh left to draw until the
 // renderer had a drawable (platform.PacedSurface).
-func (s *surface) FrameNow() { s.draw(false) }
+func (s *surface) FrameNow() { s.draw(false, 0) }
 
 var _ platform.PacedSurface = (*surface)(nil)
 
-// FrameAhead: on Android, a frame asked for goes through the pipe to the
-// UI thread before Choreographer asks for the next refresh, so the content
-// asks for its next frame as it starts one while it animates
-// (platform.FrameAheadSurface). pending, and the host's own, coalesce the
-// request the frame's end makes. iOS's display link asks at once.
-func (s *surface) FrameAhead() bool { return runtime.GOOS == "android" }
+// FrameAhead: on mobile, a frame request crosses the wire to the UI thread
+// before Choreographer or CADisplayLink schedules the next refresh, so the
+// content requests its next frame as it starts one while animating
+// (platform.FrameAheadSurface). pending, and the host's own flag, coalesce
+// the request the frame's end makes.
+func (s *surface) FrameAhead() bool { return true }
 
 var _ platform.FrameAheadSurface = (*surface)(nil)
 
 // draw sends the content a frame, paced or not, unless there is nothing
 // to draw on.
-func (s *surface) draw(paced bool) {
+func (s *surface) draw(paced bool, at float64) {
 	if s.gone || s.handle == 0 || s.w.width == 0 {
 		return
 	}
@@ -176,7 +176,7 @@ func (s *surface) draw(paced bool) {
 		s.deferred = true
 		return
 	}
-	s.send(platform.SurfaceEvent{Kind: platform.SurfaceFrame, Paced: paced})
+	s.send(platform.SurfaceEvent{Kind: platform.SurfaceFrame, Paced: paced, FrameTime: at})
 	if s.text.Active {
 		s.syncText()
 	}
@@ -285,6 +285,30 @@ func (s *surface) UpdateAccessibility(tree *platform.AccessTree) {
 
 func (s *surface) Haptic(kind string) { s.w.b.Haptic(kind) }
 
+func (s *surface) SetPictureInPicture(player uintptr, frame platform.RectF, auto bool, h platform.PictureInPictureHandler) {
+	b := s.w.b
+	if b.pips == nil {
+		b.pips = map[uintptr]platform.PictureInPictureHandler{}
+	}
+	b.pips[player] = h
+	b.call(&wire.PictureInPicture{ID: s.w.id, Player: int(player), X: frame.X, Y: frame.Y, Width: frame.W, Height: frame.H, Auto: auto}, nil)
+}
+
+func (s *surface) ReleasePictureInPicture(player uintptr) {
+	delete(s.w.b.pips, player)
+	// It waits: the engine releases player next, and the host may not
+	// have taken it yet from a PictureInPicture before this in the queue.
+	s.w.b.call(&wire.ReleasePictureInPicture{Player: int(player)}, nil)
+}
+
+func (s *surface) TogglePictureInPicture(player uintptr) {
+	s.w.b.call(&wire.TogglePictureInPicture{Player: int(player)}, nil)
+}
+
+func (s *surface) PictureInPictureRestored(player uintptr) {
+	s.w.b.call(&wire.PictureInPictureRestored{Player: int(player)}, nil)
+}
+
 func (s *surface) ShowEditMenu(x, y float64, actions []string) {
 	s.w.b.call(&wire.ShowMenu{ID: s.w.id, X: x, Y: y, Actions: actions}, nil)
 }
@@ -303,10 +327,12 @@ func (s *surface) CanStack() bool { return !s.w.opts.OwnScene && s.w.parent == n
 func (s *surface) StackMoves() bool { return runtime.GOOS == "ios" }
 
 func (s *surface) SetStack(screens []platform.StackScreen) {
-	c := wire.SetStack{ID: s.w.id, Titles: make([]string, len(screens)), Keys: make([]string, len(screens)), HideTabs: make([]bool, len(screens))}
+	c := wire.SetStack{ID: s.w.id, Titles: make([]string, len(screens)), Keys: make([]string, len(screens)),
+		HideTabs: make([]bool, len(screens)), PreventPop: make([]bool, len(screens))}
 	for i, sc := range screens {
 		c.Titles[i], c.Keys[i] = sc.Title, strconv.FormatUint(sc.Key, 10)
 		c.HideTabs[i] = sc.HideTabs
+		c.PreventPop[i] = sc.PreventPop
 	}
 	s.w.b.call(&c, &wire.SetStackReply{})
 }
@@ -422,8 +448,8 @@ func (s *surface) touch(e *wire.TouchEvent) {
 		} else {
 			s.taps = 1
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch})
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch, Time: e.Time * 1000})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 	case "move":
 		if _, ok := s.fingers[e.Pointer]; !ok {
 			return
@@ -433,14 +459,14 @@ func (s *surface) touch(e *wire.TouchEvent) {
 			d := s.spread()
 			if s.pinchDist > 0 && d > 0 {
 				cx, cy := s.center()
-				s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: cx, Y: cy, Touch: true, Pointer: platform.PointerTouch})
+				s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: cx, Y: cy, Touch: true, Pointer: platform.PointerTouch, Time: e.Time * 1000})
 				s.send(platform.SurfaceEvent{Kind: platform.PointerZoom, X: cx, Y: cy, Scale: d / s.pinchDist, Touch: true})
 			}
 			s.pinchDist = d
 			return
 		}
 		if s.touching && e.Pointer == s.primary {
-			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch})
+			s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 		}
 	case "up", "cancel":
 		delete(s.fingers, e.Pointer)
@@ -457,7 +483,7 @@ func (s *surface) touch(e *wire.TouchEvent) {
 			s.cancel()
 			return
 		}
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Clicks: s.taps, Touch: true, Pointer: platform.PointerTouch, TouchTime: e.Time, Time: e.Time * 1000})
 		s.send(platform.SurfaceEvent{Kind: platform.PointerLeave, Touch: true})
 		s.lastTapX, s.lastTapY, s.lastTapTime = e.X, e.Y, e.Time
 	}
@@ -547,14 +573,17 @@ func (s *surface) mouse(e *wire.TouchEvent) {
 	switch e.Phase {
 	case "down":
 		s.mouseButton = button
-		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Button: button, Clicks: 1, Pointer: pointer, Pressure: pressure})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerDown, X: e.X, Y: e.Y, Button: button, Clicks: 1, Pointer: pointer, Pressure: pressure,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	case "up":
 		// The one that went down: a release tells of none held any more.
-		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Button: s.mouseButton, Clicks: 1, Pointer: pointer})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerUp, X: e.X, Y: e.Y, Button: s.mouseButton, Clicks: 1, Pointer: pointer,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	case "cancel":
 		s.send(platform.SurfaceEvent{Kind: platform.PointerLeave})
 	default:
-		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Pointer: pointer, Pressure: pressure})
+		s.send(platform.SurfaceEvent{Kind: platform.PointerMove, X: e.X, Y: e.Y, Pointer: pointer, Pressure: pressure,
+			Time: e.Time * 1000, TiltX: e.TiltX, TiltY: e.TiltY, Twist: e.Twist})
 	}
 }
 
@@ -605,7 +634,9 @@ func (s *surface) accessTree() []byte {
 		w.Int(int(n.Role))
 		w.String(n.Label)
 		value := n.Value
-		if n.Role.Ranged() && value == "" && n.Max > n.Min {
+		// Now below Min is an unknown length (a Spinner, an indeterminate
+		// progress): there is no percentage to read.
+		if n.Role.Ranged() && value == "" && n.Max > n.Min && n.Now >= n.Min {
 			value = strconv.Itoa(int(math.Round(100*(n.Now-n.Min)/(n.Max-n.Min)))) + "%"
 		}
 		w.String(value)
@@ -646,11 +677,23 @@ func (b *Backend) handleSurface(op uint64, r *wire.Reader, w *wire.Writer) bool 
 		return nil
 	}
 	switch op {
+	case wire.EventPictureInPictureChanged:
+		var e wire.PictureInPictureChangedEvent
+		e.Decode(r)
+		if h := b.pips[uintptr(e.Player)]; h != nil {
+			h.PictureInPictureChanged(e.Active)
+		}
+	case wire.EventPictureInPictureRestore:
+		var e wire.PictureInPictureRestoreEvent
+		e.Decode(r)
+		if h := b.pips[uintptr(e.Player)]; h != nil {
+			h.PictureInPictureRestore()
+		}
 	case wire.EventFrame:
 		var e wire.FrameEvent
 		e.Decode(r)
 		if s := sf(e.ID); s != nil {
-			s.frame()
+			s.frame(e.Time)
 		}
 	case wire.EventSurfaceChanged:
 		var e wire.SurfaceChangedEvent
@@ -716,6 +759,13 @@ func (b *Backend) handleSurface(op uint64, r *wire.Reader, w *wire.Writer) bool 
 		e.Decode(r)
 		if s := sf(e.ID); s != nil {
 			s.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopped, To: e.Depth})
+		}
+	case wire.EventStackPopAttempt:
+		var e wire.StackPopAttemptEvent
+		e.Decode(r)
+		if s := sf(e.ID); s != nil {
+			key, _ := strconv.ParseUint(e.Key, 10, 64)
+			s.send(platform.SurfaceEvent{Kind: platform.SurfaceStackPopAttempt, ID: key})
 		}
 	case wire.EventStatusBarTapped:
 		if w := b.front(); w != nil && w.s != nil {

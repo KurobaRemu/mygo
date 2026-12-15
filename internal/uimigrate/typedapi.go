@@ -13,6 +13,7 @@ var typedMethods = map[string]map[string]bool{
 	"Autofill":         set("Autocomplete", "Combobox", "SearchField", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
 	"Capitalize":       set("Autocomplete", "Combobox", "SearchField", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
 	"Choice":           set("Segmented", "Tabs", "ToggleGroup"),
+	"Collapsed":        set("Split", "SplitPercent", "SplitVertical", "SplitVerticalPercent"),
 	"Composing":        set("Autocomplete", "Combobox", "SearchField", "TextArea", "TextAreaBase", "TextAreaBuffer", "TextAreaBufferBase", "TextInput", "TextInputBase", "TextInputBuffer", "TextInputBufferBase"),
 	"FillEqually":      set("Segmented", "Tabs", "ToggleGroup"),
 	"Fit":              set("Image", "Video"),
@@ -51,8 +52,8 @@ var typedMethods = map[string]map[string]bool{
 // partsMethods are the methods of the parts of 1.0's bases (TabsParts, MenuParts…).
 var partsMethods = set(
 	"ActionButton", "CheckItem", "Close", "CloseButton", "Dismiss", "Empty", "Filter",
-	"Filtering", "Group", "Highlighted", "Item", "Open", "Panel", "Popup", "RadioItem",
-	"Segment", "Separator", "SetOpen", "Submenu", "Suggest", "Tab",
+	"Filtering", "Group", "Highlighted", "Item", "OnClose", "Open", "Panel", "Popup",
+	"RadioItem", "Reorder", "Segment", "Separator", "SetOpen", "Submenu", "Suggest", "Tab",
 )
 
 // partsFuncs are the functions of ui returning the parts of a base, with

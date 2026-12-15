@@ -361,12 +361,16 @@ type saved struct {
 	owner     *Owner
 	ownerNode *node
 	out       outsideMark
+	scope     int
 }
 
 // begin starts a run of obs: the reads that follow are tracked to it, and
 // what it makes belongs to it.
 func begin(obs *node) saved {
-	s := saved{observer: rt.observer, owner: rt.owner, ownerNode: rt.ownerNode}
+	s := saved{observer: rt.observer, owner: rt.owner, ownerNode: rt.ownerNode, scope: -1}
+	if EnterScope != nil && obs.owner != nil && obs.owner.scope != nil {
+		s.scope = EnterScope(obs.owner.scope)
+	}
 	if rt.out != nil {
 		s.out = markOutside()
 	}
@@ -407,6 +411,9 @@ func end(obs *node, s saved, ok bool) {
 	obs.flags &^= running
 	rt.computing--
 	rt.observer, rt.owner, rt.ownerNode = s.observer, s.owner, s.ownerNode
+	if s.scope >= 0 {
+		ExitScope(s.scope)
+	}
 	if obs.flags&disposed != 0 {
 		// Disposed as it ran: what it read since holds it no longer.
 		unlinkDeps(obs)
@@ -414,6 +421,9 @@ func end(obs *node, s saved, ok bool) {
 	if rt.computing == 0 && rt.batch == 0 && !rt.flushing && rt.count > 0 {
 		// Writes made while it ran, as an effect made at mount writes.
 		flush()
+	}
+	if DisposedMemoDiagnostics && (gone.memos != nil || gone.revived != nil) {
+		settleGone()
 	}
 }
 
@@ -423,10 +433,7 @@ func enqueue(n *node) {
 		return
 	}
 	n.flags |= queued
-	i := int(n.depth) + 1
-	if i < 0 {
-		i = 0
-	}
+	i := max(int(n.depth)+1, 0)
 	for len(rt.heads) <= i {
 		rt.heads = append(rt.heads, nil)
 		rt.tails = append(rt.tails, nil)
@@ -523,6 +530,9 @@ func refresh(m *node) {
 		}
 	}
 	old := m.version
+	if DisposedMemoDiagnostics && DisposedDepended != nil {
+		defer DeferDisposedReports()()
+	}
 	if m.self.compute() {
 		m.version++
 	}
@@ -565,6 +575,9 @@ func Batch(fn func()) {
 		if rt.batch == 0 && rt.computing == 0 {
 			flush()
 		}
+		if DisposedMemoDiagnostics && (gone.memos != nil || gone.revived != nil) {
+			settleGone()
+		}
 	}()
 	fn()
 }
@@ -581,6 +594,9 @@ func Handle(fn func()) {
 		rt.batch--
 		if rt.batch == 0 && rt.computing == 0 {
 			flush()
+		}
+		if DisposedMemoDiagnostics && (gone.memos != nil || gone.revived != nil) {
+			settleGone()
 		}
 	}()
 	fn()
@@ -609,7 +625,12 @@ func flush() {
 	}
 	rt.flushing = true
 	rt.flushes++
-	defer func() { rt.flushing = false }()
+	defer func() {
+		rt.flushing = false
+		if DisposedMemoDiagnostics && (gone.memos != nil || gone.revived != nil) {
+			settleGone()
+		}
+	}()
 	for {
 		drain()
 		if len(rt.after) == 0 {

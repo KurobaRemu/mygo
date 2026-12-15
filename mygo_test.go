@@ -27,6 +27,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/egoist/mygo/internal/appbackend"
 	"github.com/egoist/mygo/internal/fake"
 	"github.com/egoist/mygo/internal/platform"
 	"github.com/egoist/mygo/internal/tsgen"
@@ -38,11 +39,29 @@ import (
 var fb *fake.Backend
 
 func TestMain(m *testing.M) {
+	if len(os.Args) >= 3 && os.Args[1] == "--mygo-launch-helper" {
+		// Report the child's environment before the tests change it.
+		launchHelper(os.Args[2])
+		return
+	}
+	// The single instance tests keep their sockets and locks out of the
+	// user's runtime folder, in one that helper processes inherit.
+	var runtimeDir string
+	if os.Getenv("MYGO_TEST_RUNTIME_DIR") == "" {
+		dir, err := os.MkdirTemp(shortTempParent(), "mygo-test-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		runtimeDir = dir
+		os.Setenv("MYGO_TEST_RUNTIME_DIR", dir)
+		os.Setenv("XDG_RUNTIME_DIR", dir)
+	}
 	if os.Getenv("MYGO_TEST_SECOND_INSTANCE") == "1" {
 		// Helper process for TestSingleInstance. Only an instance that
 		// hands over passes the foreground on (Windows).
 		helper := fake.New()
-		backendOnce.Do(func() { theBackend = helper })
+		appbackend.Once.Do(func() { appbackend.Backend = helper })
 		packageIdentifier = os.Getenv("MYGO_TEST_IDENTIFIER")
 		App.SetName(cmp.Or(os.Getenv("MYGO_TEST_INSTANCE_NAME"), "MyGoTest"))
 		singleInstanceTestHelper(helper)
@@ -61,7 +80,7 @@ func TestMain(m *testing.M) {
 		panic("mygo test crash")
 	}
 	fb = fake.New()
-	backendOnce.Do(func() { theBackend = fb })
+	appbackend.Once.Do(func() { appbackend.Backend = fb })
 	// The fake backend's download controls, which record what they do.
 	linkNativeDownloadControls = func(platform.DownloadProgress) func(platform.Page, string, string, platform.DownloadAction) error {
 		return func(p platform.Page, url, path string, action platform.DownloadAction) error {
@@ -82,6 +101,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("MYGO_TEST_EVAL_AFTER_QUIT") == "1" {
 		evalAfterQuit()
 	}
+	if mode := os.Getenv("MYGO_TEST_SYSTEM_TERM"); mode != "" {
+		systemTerm(mode)
+	}
 	// A quit that a test lets through must not end the tests.
 	stopGrace = 0
 	if os.Getenv("MYGO_TEST_BEFORE_RUN") == "1" {
@@ -96,7 +118,13 @@ func TestMain(m *testing.M) {
 		whenLaunched(func() { os.Exit(0) })
 	} else {
 		App.WhenReady(func() {
-			go func() { os.Exit(m.Run()) }()
+			go func() {
+				code := m.Run()
+				if runtimeDir != "" {
+					os.RemoveAll(runtimeDir)
+				}
+				os.Exit(code)
+			}()
 		})
 	}
 	if err := App.Run(); err != nil {
@@ -769,6 +797,46 @@ func TestUntrustedOriginsCannotCall(t *testing.T) {
 	}
 }
 
+// A call from a page at an origin the app did not trust is refused on
+// the spot, from its id and token alone: its arguments are never decoded,
+// which would otherwise expand many times over in the decoder before the
+// refusal, and no goroutine is started for it. A trusted page's call of
+// the same size is still decoded and answered.
+func TestCallFromUntrustedOriginAboveLimit(t *testing.T) {
+	bindForTest(t, "Trust", &testService{})
+	_, fw := readyWindow(t, WindowOptions{Page: PageOptions{TrustedOrigins: []string{"https://partner.example"}}})
+	onMain(func() { fw.H.NavigationCommitted("https://evil.example/") })
+	refused := func(id string) bool {
+		for _, s := range fw.Scripts() {
+			if strings.Contains(s, `"id":`+id+`,`) && strings.Contains(s, "not allowed to call Go methods") {
+				return true
+			}
+		}
+		return false
+	}
+	page(fw, `{"t":"call","id":30,"k":"tok","m":"Trust.Hello","a":["x"]}`)
+	onMain(func() {}) // behind the reply's flush in the loop queue
+	onMain(func() {})
+	if !refused("30") {
+		t.Error("a small call from an untrusted origin was not refused on the spot")
+	}
+	// Arguments that are not even JSON: decoding them would fail, so a
+	// refusal shows they were never read.
+	big := strings.Repeat("0,", 100000)
+	page(fw, fmt.Sprintf(`{"t":"call","id":40,"k":"tok","m":"Trust.Hello","a":[%s!]}`, big))
+	onMain(func() {})
+	onMain(func() {})
+	if !refused("40") {
+		t.Error("an oversized call from an untrusted origin was not refused from its id alone")
+	}
+	onMain(func() { fw.H.NavigationCommitted("https://partner.example/page") })
+	page(fw, fmt.Sprintf(`{"t":"call","id":50,"k":"tok","m":"Trust.Hello","a":[%s0]}`, big))
+	m := received(t, fw, func(m map[string]any) bool { return m["t"] == "reply" && m["id"] == float64(50) })
+	if strings.Contains(fmt.Sprint(m["e"]), "not allowed") {
+		t.Errorf("a trusted page's oversized call was refused: %v", m["e"])
+	}
+}
+
 func TestMessagesNeedTheSecret(t *testing.T) {
 	svc := &testService{}
 	bindForTest(t, "Secret", svc)
@@ -1007,7 +1075,7 @@ func TestChannels(t *testing.T) {
 	const size = 600 << 10
 	page(fw, `{"t":"call","id":2,"k":"tok","m":"Stream.Blobs","a":[3,`+fmt.Sprint(size)+`,8]}`)
 	for range 2 {
-		if err := <-s.sent; err != nil {
+		if err := wait.For(t, "the send to be acknowledged", s.sent); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1037,7 +1105,7 @@ func TestChannels(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 	page(fw, `{"t":"chan-ack","c":8,"k":"tok","n":2}`)
-	if err := <-s.sent; err != nil {
+	if err := wait.For(t, "the page to acknowledge the values", s.sent); err != nil {
 		t.Fatal(err)
 	}
 	received(t, fw, func(m map[string]any) bool { return m["t"] == "reply" && m["id"] == float64(2) })
@@ -1046,10 +1114,10 @@ func TestChannels(t *testing.T) {
 	page(fw, `{"t":"call","id":3,"k":"tok","m":"Stream.Wait","a":[9]}`)
 	received(t, fw, func(m map[string]any) bool { return m["c"] == float64(9) && m["p"] == "ready" })
 	page(fw, `{"t":"chan-close","c":9,"k":"tok"}`)
-	if err := <-s.stopped; !errors.Is(err, context.Canceled) {
+	if err := wait.For(t, "the call to be canceled", s.stopped); !errors.Is(err, context.Canceled) {
 		t.Errorf("call context: %v", err)
 	}
-	if err := <-s.sent; !errors.Is(err, ErrChannelClosed) {
+	if err := wait.For(t, "the send to be canceled", s.sent); !errors.Is(err, ErrChannelClosed) {
 		t.Errorf("Send after the page closed the channel = %v", err)
 	}
 	received(t, fw, func(m map[string]any) bool { return m["t"] == "reply" && m["id"] == float64(3) })
@@ -1063,10 +1131,10 @@ func TestChannels(t *testing.T) {
 	page(fw, `{"t":"call","id":4,"k":"tok","m":"Stream.Wait","a":[10]}`)
 	received(t, fw, func(m map[string]any) bool { return m["c"] == float64(10) && m["p"] == "ready" })
 	onMain(func() { fw.H.NavigationCommitted("about:blank#next") })
-	if err := <-s.stopped; !errors.Is(err, context.Canceled) {
+	if err := wait.For(t, "the call to be canceled", s.stopped); !errors.Is(err, context.Canceled) {
 		t.Errorf("call context after navigating: %v", err)
 	}
-	if err := <-s.sent; !errors.Is(err, ErrChannelClosed) {
+	if err := wait.For(t, "the send to be canceled", s.sent); !errors.Is(err, ErrChannelClosed) {
 		t.Errorf("Send after navigating = %v", err)
 	}
 
@@ -1083,7 +1151,7 @@ func TestChannels(t *testing.T) {
 	case <-time.After(wait.Guard):
 		t.Fatal("a channel the page closed before its call started did not cancel the call")
 	}
-	if err := <-s.sent; !errors.Is(err, ErrChannelClosed) {
+	if err := wait.For(t, "the send to be canceled", s.sent); !errors.Is(err, ErrChannelClosed) {
 		t.Errorf("Send on a channel closed early = %v", err)
 	}
 
@@ -1282,10 +1350,12 @@ func TestEval(t *testing.T) {
 		switch {
 		case strings.Contains(body, "(async()=>(\ndocument.title\n))()"):
 			return `{"ok":true,"v":"Title"}`, nil
-		case strings.Contains(body, "(async()=>(\nlet x = 1; return x\n))()"):
-			return "", errors.New("SyntaxError: Unexpected token")
 		case strings.Contains(body, "(async()=>{\nlet x = 1; return x\n})()"):
 			return `{"ok":true,"v":1}`, nil
+		case strings.Contains(body, "(async()=>(\nx++\nreturn2()\n))()"):
+			return "", errors.New("SyntaxError: Unexpected identifier 'return2'")
+		case strings.Contains(body, "(async()=>{\nx++\nreturn2()\n})()"):
+			return `{"ok":true,"v":2}`, nil
 		case strings.Contains(body, "boom"):
 			return `{"ok":false,"e":"boom"}`, nil
 		}
@@ -1295,9 +1365,18 @@ func TestEval(t *testing.T) {
 	if err != nil || v != "Title" {
 		t.Errorf("Eval expression = %v, %v", v, err)
 	}
+	// Statements that cannot be an expression run as a function body at
+	// once: WebKit tells the page of a script that does not compile.
+	bodies = nil
 	n, err := EvalAs[int](w.Page(), "let x = 1; return x")
-	if err != nil || n != 1 {
+	if err != nil || n != 1 || len(bodies) != 1 {
 		t.Errorf("Eval statements = %v, %v (bodies %q)", n, err, bodies)
+	}
+	// Others are tried as an expression first.
+	bodies = nil
+	n, err = EvalAs[int](w.Page(), "x++\nreturn2()")
+	if err != nil || n != 2 || len(bodies) != 2 {
+		t.Errorf("Eval statements tried as an expression = %v, %v (bodies %q)", n, err, bodies)
 	}
 	var evalErr *EvalError
 	if _, err := w.Page().Eval("boom()"); !errors.As(err, &evalErr) || evalErr.Message != "boom" {
@@ -1413,7 +1492,7 @@ func TestEvalAnsweredByNextPage(t *testing.T) {
 		v, err := w.Page().Eval("navigator.userAgent")
 		done <- res{v, err}
 	}()
-	reply := <-replies
+	reply := wait.For(t, "the call to reach the page", replies)
 	onMain(func() { fw.H.NavigationCommitted("app://localhost/") })
 	onMain(func() { reply(`{"ok":true,"v":"Agent"}`, nil) })
 	select {
@@ -1597,9 +1676,7 @@ func TestProtocolCORS(t *testing.T) {
 		if origin != "" {
 			h.Set("Origin", origin)
 		}
-		for k, v := range extra {
-			h[k] = v
-		}
+		maps.Copy(h, extra)
 		req := &platform.SchemeRequest{Context: context.Background(), Method: method, URL: "assets://localhost" + path, Header: h, Responder: rec}
 		onMain(func() { fw.H.SchemeRequest(req) })
 		select {
@@ -2294,7 +2371,7 @@ func TestThemePreferencesAreReadOnce(t *testing.T) {
 		t.Fatalf("Preferences = %+v", p)
 	}
 	before := fb.PreferenceReads()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if p := Theme.Preferences(); p.Accent.R != 1 {
 			t.Fatalf("Preferences = %+v", p)
 		}
@@ -2412,12 +2489,15 @@ var needsAppCalls = []struct {
 	{"Shell.OpenExternal", func() { Shell.OpenExternal("https://example.com") }},
 	{"Shell.OpenPath", func() { Shell.OpenPath("/") }},
 	{"Shell.ShowItemInFolder", func() { Shell.ShowItemInFolder("/") }},
+	{"Shell.RevealItem", func() { Shell.RevealItem("/") }},
 	{"Shell.TrashItem", func() { Shell.TrashItem("/nonexistent") }},
 	{"Shell.Beep", func() { Shell.Beep() }},
 	{"Shell.FileIcon", func() { Shell.FileIcon("/", 16) }},
 	{"Shell.TypeIcon", func() { Shell.TypeIcon("pdf", 16) }},
 	{"Shell.InstalledApps", func() { Shell.InstalledApps() }},
 	{"Shell.LaunchApp", func() { Shell.LaunchApp(InstalledApp{Path: "/"}) }},
+	{"Shell.LaunchAppWithOptions", func() { Shell.LaunchAppWithOptions(InstalledApp{Path: "/"}, LaunchOptions{}) }},
+	{"Shell.LaunchExecutable", func() { Shell.LaunchExecutable("/", LaunchOptions{}) }},
 	{"Clipboard.ReadText", func() { Clipboard.ReadText() }},
 	{"Clipboard.WriteText", func() { Clipboard.WriteText("x") }},
 	{"Clipboard.ReadHTML", func() { Clipboard.ReadHTML() }},
@@ -2563,6 +2643,17 @@ func beforeRun() {
 			App.Locale(), App.PreferredLanguages(), App.Region())
 	}()
 	fmt.Print(<-asked)
+	// A call that needs the app, from a goroutine main starts before Run:
+	// it waits for the app instead of panicking as main would.
+	offMain := make(chan string, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				offMain <- fmt.Sprint("panicked: ", r)
+			}
+		}()
+		offMain <- fmt.Sprint(Native("test").Call(context.Background(), "ping", nil, nil))
+	}()
 	// An event for a frontend, as an app of one declares, so that generate
 	// mode has a client to write.
 	NewEvent[int]("test:before-run")
@@ -2588,7 +2679,10 @@ func beforeRun() {
 		fmt.Println("dark:", Theme.IsDark())
 		fmt.Println("gtk css:", fb.StyleSheet == "headerbar {}")
 		fmt.Println("dock menu:", fb.DockMenu != nil && fb.DockMenu.Items[0].Label == "New Window")
-		App.Quit()
+		go func() {
+			fmt.Println("native call off the main thread:", <-offMain)
+			App.Quit()
+		}()
 	})
 	if err := App.Run(); err != nil {
 		fmt.Println(err)
@@ -2615,7 +2709,8 @@ func TestBeforeRun(t *testing.T) {
 		"locale off the main thread: en\n",
 		"preferred off the main thread: [en-US]\n",
 		"region off the main thread: {Locale:en-US FirstWeekday:Sunday HourCycle:12}\n",
-		"dark: true\n", "gtk css: true\n", "dock menu: true\n"}
+		"dark: true\n", "gtk css: true\n", "dock menu: true\n",
+		"native call off the main thread: " + errors.ErrUnsupported.Error() + "\n"}
 	for _, c := range needsAppCalls {
 		wants = append(wants, c.name+": mygo: "+c.name+" called before ")
 	}
@@ -2729,15 +2824,13 @@ func TestGlobalShortcutRegisterRace(t *testing.T) {
 	var bound, calls atomic.Int32
 	start := make(chan struct{})
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			<-start
 			if err := GlobalShortcut.Register(acc, func() { calls.Add(1) }); err == nil {
 				bound.Add(1)
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -2892,6 +2985,20 @@ func TestSingleInstance(t *testing.T) {
 		}
 	case <-time.After(wait.Guard):
 		t.Fatal("OnOpenURL not called for the forwarded URL")
+	}
+}
+
+// TestBadgeCount: the count reaches the backend as the Dock's badge, which
+// the fake keeps so that an app's tests can read it, and zero clears it.
+func TestBadgeCount(t *testing.T) {
+	t.Cleanup(func() { App.Dock.SetBadge("") })
+	App.SetBadgeCount(3)
+	if got := App.Dock.Badge(); got != "3" {
+		t.Errorf("badge %q after SetBadgeCount(3)", got)
+	}
+	App.SetBadgeCount(0)
+	if got := App.Dock.Badge(); got != "" {
+		t.Errorf("badge %q after SetBadgeCount(0)", got)
 	}
 }
 

@@ -53,6 +53,11 @@ type engine struct {
 	// the appearance with, when the app set them (SetThemes).
 	themeSet bool
 	themes   [2]*Theme
+	// systemDark is the system's dark appearance where the host cannot
+	// say it itself, as a Tester's (SetDark records it), which
+	// systemTheme and SetThemes follow as a window follows the desktop's.
+	systemDark    bool
+	systemDarkSet bool
 	// lit is the theme the app set or the appearance chose, which theme
 	// is unless the window is not drawn active (inactive), when theme is
 	// its copy in its InactiveAccent, dim.
@@ -194,6 +199,10 @@ type engine struct {
 	// textGen is the text system's atlas generations prev was painted
 	// with: glyphs of another refer to other places in the atlases.
 	textGen [2]uint64
+	// textVer is the versions of the atlases when prev was painted: the
+	// masks a frame draws for the first time are in their transient room,
+	// which another window's frame may since have drawn over (#750).
+	textVer [2]uint64
 	// tabsUsed, prettyUsed and breakAllUsed say the window's text system
 	// was told to set tab stops, keep last lines from holding a word alone
 	// and break lines between any graphemes, as the first text asked: each window's, which may be its own (a
@@ -202,6 +211,15 @@ type engine struct {
 	theme0                             *Theme
 
 	hovered, pressed, focused nodeID
+	// primarySource and primaryText are the selection last offered as
+	// the system's PRIMARY (publishPrimary); primaryKey is what the
+	// focused editor's selection was checked at, which primaryStale says
+	// an event may have changed since: a frame reads the selection's text
+	// only then, not as a large selection scrolls.
+	primarySource Element
+	primaryText   string
+	primaryKey    primaryKey
+	primaryStale  bool
 	// spaceHeld is the button with the focus that Space holds down, which
 	// it clicks as it goes up (spaceDown).
 	spaceHeld nodeID
@@ -292,6 +310,10 @@ type engine struct {
 	shortcuts []*shortcut
 	// textInput is the node a text input method edits, 0 for none.
 	textInput nodeID
+	// sentInput is the state last told the host, so an unchanged frame
+	// does not ask the platform again.
+	sentInput    platform.TextInputState
+	sentInputSet bool
 	// unfocused says the window does not have the keyboard (inactive is
 	// whether it is drawn active, which it can be without); activeFn, set
 	// once a text input is made, follows it changing (caret.go); blink
@@ -316,6 +338,9 @@ type engine struct {
 	// (previewcard.go): both hear the hover move.
 	tips  tipper
 	cards hoverer
+	// marks marks the matches of TextHighlights, once an element has one
+	// (texthighlight.go).
+	marks textMarker
 	// fmts are the regional formats of the controls showing dates and
 	// times, once one shows (formats.go), which localeChanged tells of a
 	// change of the language or the formats.
@@ -348,6 +373,14 @@ type engine struct {
 	// which the next takes up.
 	spareMoving  []movingRef
 	reduceMotion bool
+	// touchCfg is the system's thresholds of touch gestures, zero for
+	// MyGo's own (touch.go).
+	touchCfg platform.TouchConfig
+	// desktopReduce is whether the desktop asks for less motion, which
+	// the app's motion setting (Context.SetMotion) may override into
+	// reduceMotion.
+	desktopReduce bool
+	motionSetting MotionSetting
 	// hasExit says at least one node in the engine has been styled with an
 	// Exit transition, so depart/For must check leave instead of retiring
 	// directly.
@@ -444,9 +477,10 @@ type engine struct {
 	// pacing the drawings asking for a rate, a *pacer (framerate.go),
 	// repaints those asking to paint again later, a *repaintTimers
 	// (animate.go), and inMotion those telling whether they move, a
-	// *transitionings (transitioning.go), and sizes those telling their
-	// size, a *sizeWatches (elsize.go).
-	matches, inViews, truncs, pacing, repaints, inMotion, sizes any
+	// *transitionings (transitioning.go), sizes those telling their size,
+	// a *sizeWatches (elsize.go), and hooks the functions the app runs
+	// after each frame, a *frameHooks (afterframe.go).
+	matches, inViews, truncs, pacing, repaints, inMotion, sizes, hooks any
 	// unpace has the display refresh at its own rate again, for a frame
 	// asked for while the drawings asking for a rate had it refresh less
 	// often (framerate.go); nil until one asks.
@@ -483,10 +517,10 @@ type engine struct {
 	// which it takes once it shows, unless the focus moved meanwhile.
 	focusAfter *heldFocus
 	// zoom is the content's zoom and the window's own size (zoom.go), nil
-	// until the view zooms; sizeSig is Context.Size's signal, nil until a
-	// view reads it.
-	zoom    *zoomState
-	sizeSig *reactive.Signal[Size]
+	// until the view zooms. Size and Scale make their signals on first read.
+	zoom     *zoomState
+	sizeSig  windowSignal[Size]
+	scaleSig windowSignal[float32]
 	// themeSig, prefsSig, zoomSig, localeSig, modsSig and dirSig are what
 	// the Context's getters of them read, so that a binding reading one
 	// follows its changes (tracked.go): nil until one is read.
@@ -594,6 +628,9 @@ type engine struct {
 	beforeLayout []func()
 	groupKeys    func(k KeyEvent) bool
 	overlayKeys  func(k KeyEvent) bool
+	// spatial moves the focus with the arrows by where the elements are
+	// (SetSpatialFocus).
+	spatial spatialKeys
 	// madeIn hears a Show, For or Dynamic make its elements anew, in the
 	// group it gives (Toolbar, which styles its buttons): nil until a
 	// widget that needs it is made.
@@ -601,10 +638,12 @@ type engine struct {
 	// repeat says the key the shortcut running took came as the
 	// auto-repeat of a key held (ShortcutRepeated).
 	repeat bool
-	// ptr is the device of the last pointer event and pressure how hard
-	// it pressed (PointerEvent.Pointer, Pressure).
-	ptr      PointerType
-	pressure float32
+	// The last pointer sample, for PointerEvent's device, pressure,
+	// timestamp and pen angles.
+	ptr                 PointerType
+	pressure            float32
+	pointerTime         float64
+	tiltX, tiltY, twist int
 	// inputs is the state of those features, an *inputState made on
 	// first use (inputmore.go).
 	inputs any
@@ -625,6 +664,11 @@ type pointerGesture interface {
 	release(p Point, canceled bool) bool
 	// escape reports whether the gesture took Escape, giving up.
 	escape() bool
+	// lifts reports whether id is a source of what the gesture drags,
+	// which a finger held on it lifts (touch.go), and dragging whether
+	// the gesture drags now.
+	lifts(id nodeID) bool
+	dragging() bool
 	// paint paints over the frame.
 	paint(p *Painter)
 }
@@ -643,8 +687,13 @@ type toucher interface {
 	paint(p *Painter, id nodeID, box Rect)
 	bars(id nodeID) float32
 	// stretch returns the transform of what id holds as Android's
-	// stretch shows it.
+	// stretch shows it. paintStretched paints what id holds stretched by
+	// m from a temporary GPU layer of it unstretched
+	// (Painter.paintStretchLayer), or reports false for the painter to
+	// paint it stretched itself: here, for apps of desktops, which have
+	// no touch, not to link it.
 	stretch(id nodeID, box Rect) (scene.Affine, bool)
+	paintStretched(p *Painter, id nodeID, st *cstyle, box, inner Rect, ox, oy, sx, sy float32, m scene.Affine, clips bool) bool
 	// paintTop paints over all the window shows: a text's handles.
 	// typed hears keys typed and commands, which hide them.
 	paintTop(p *Painter)
@@ -681,9 +730,10 @@ type host interface {
 	updateAccessibility(t *platform.AccessTree)
 	post(fn func())
 	clipboard() clipboard
-	// now is the time; wakeAt has the engine's timers run at t.
+	// now is the time; wakeAt has the engine's timers run at t, and
+	// returns a function stopping that, nil where nothing is to stop.
 	now() time.Time
-	wakeAt(t time.Time)
+	wakeAt(t time.Time) (stop func())
 	// popupMenu shows m as the system's menu at (x, y), calling chosen
 	// with the ID of the item chosen, if one is; it reports whether the
 	// host has such menus.
@@ -711,6 +761,9 @@ type Stats struct {
 	Painted, Reused, Moved int
 	// Bindings is how many times bindings and effects ran.
 	Bindings int
+	// Hovers is how many times the engine found what is under the
+	// pointer anew: a hit test over the window's nodes.
+	Hovers int
 	// Restyled is how many times an element's resolved style changed: a
 	// style set, or a state of its own or of its group's that it has a
 	// style for.
@@ -772,6 +825,7 @@ func (e *engine) mount(view func()) {
 	// the event loop, and another window's first frame in it (#3239).
 	// The window disposes it as it closes (detach).
 	e.owner = reactive.NewDetached()
+	e.owner.SetScope(e.ctx)
 	followLanguage(e)
 	e.owner.Run(func() {
 		e.ctx.in(e.root, 0, func() {
@@ -1036,12 +1090,20 @@ func (e *engine) frame(now time.Time) {
 			e.layout()
 		}
 	}
+	if e.marks != nil && e.marks.laid() {
+		// It scrolled to the current match.
+		e.layout()
+	}
 	e.instant = false
 	e.themeFades = e.themeFades[:0]
+	// Whether the frame found what is under the pointer before painting,
+	// and how many bindings had run by then.
+	hovered, effects := false, 0
 	if e.moved != e.hoverMoved {
 		// What moved, as a list scrolling, brought another element under
 		// the pointer: the frame paints it hovering, not the one it left.
 		// What that changes, as a button showing on the row, lays out.
+		hovered, effects = true, reactive.ReadStats().Effects
 		e.rehover()
 		e.layout()
 	}
@@ -1065,12 +1127,25 @@ func (e *engine) frame(now time.Time) {
 	}
 	e.recycle()
 	e.trimKidsBuf()
-	e.rehover()
+	if !hovered || e.moved != e.hoverMoved || e.hoverLost || reactive.ReadStats().Effects != effects {
+		// What the frame changed may take the pointer anew where nothing
+		// moved, as an element turning invisible or taking clicks; or
+		// what ran after the hit test above, as the hover's handlers or
+		// afterPresent's, moved or changed something; or the hovered
+		// element went. A frame that found it before painting, with
+		// nothing since, does not look again (#3302).
+		e.rehover()
+	}
 	if d, ok := e.gesture.(*dragger); ok {
 		d.reover()
 	}
 	e.tellAccess()
 	e.updateTextInput()
+	if inspectorBuilt {
+		if l := e.remakeLog(); l != nil {
+			l.frameEnd()
+		}
+	}
 	if inspectorBuilt && e.insp != nil {
 		e.insp.frameEnd()
 	}
@@ -1256,7 +1331,7 @@ func (e *engine) setTheme(t *Theme) {
 		if text {
 			bits |= dirtyText | dirtyLayout
 		}
-		if t.DisableAutoDimming != old.DisableAutoDimming {
+		if t.DisableAutoDimming != old.DisableAutoDimming || t.disabledOpacity() != old.disabledOpacity() {
 			// The opacity of what is disabled follows it (dimDisabled).
 			for i := 1; i < len(e.nodes); i++ {
 				if e.nodes[i].flags&(flagDisabled|flagRemoved) == flagDisabled {
@@ -1303,10 +1378,29 @@ var (
 // outside is the context of no window, which has no parent.
 var outside Context
 
+func init() {
+	reactive.CurrentScope = func() any {
+		if top == &outside {
+			return nil
+		}
+		return top
+	}
+	reactive.EnterScope = func(scope any) int {
+		c := scope.(*Context)
+		if top == c {
+			return -1
+		}
+		return push(c)
+	}
+	reactive.ExitScope = func(n int) {
+		pop(n)
+	}
+}
+
 // Current returns the context of the window whose view is being made, or
-// whose event handler, effect, timer, posted function or frame is running.
-// Outside those it panics: a goroutine takes the context before it starts,
-// and posts what it does with it (Context.Post).
+// whose event handler, binding, memo, effect, timer, posted function or
+// frame is running. Outside those it panics: a goroutine takes the context
+// before it starts, and posts what it does with it (Context.Post).
 func Current() *Context {
 	if top == &outside {
 		panic("ui.Current called outside a window: call it while a view is made or while the window's handlers and effects run, and give goroutines the context they need")
@@ -1404,7 +1498,12 @@ func (c *Context) SetThemes(light, dark *Theme) {
 		e.systemTheme()
 		return
 	}
-	// Elsewhere, as in a Tester, the appearance is the theme's.
+	// Elsewhere, as in a Tester, the appearance is what SetDark recorded
+	// of the system's, or the current theme's while nothing was recorded.
+	if e.systemDarkSet {
+		e.applySystemTheme(e.systemDark)
+		return
+	}
 	switch {
 	case e.themes[0] == nil:
 	case e.theme.Dark:
@@ -1572,10 +1671,11 @@ func (el Element) Label[V StringValue](v V) Element {
 }
 
 // Disabled turns the element off while v is true, with what is inside
-// it: they take no input and no focus, assistive technology reads them
-// as disabled, and their Disabled styles apply. The element shows at half
-// its opacity with what is inside it, unless its Disabled style sets an
-// opacity, DimDisabled(false) keeps it, or the theme's
+// it: they take no input and no focus, a press held on them ends without
+// a click, assistive technology reads them as disabled, and their
+// Disabled styles apply. The element shows at half its opacity (the
+// theme's DisabledOpacity) with what is inside it, unless its Disabled
+// style sets an opacity, DimDisabled(false) keeps it, or the theme's
 // DisableAutoDimming.
 func (el Element) Disabled[V BoolValue](v V) Element {
 	if id := el.node(); id != 0 {
@@ -1589,6 +1689,9 @@ func (el Element) Disabled[V BoolValue](v V) Element {
 				n.flags |= flagDisabled
 				if e.within(e.focused, id) {
 					e.setFocus(e.focusOutside(id), false)
+				}
+				if e.within(e.pressed, id) {
+					e.cancelPress(e.pointer)
 				}
 			} else {
 				n.flags &^= flagDisabled
@@ -1739,7 +1842,7 @@ func (el Element) OnPress(fn func(down bool)) Element {
 func (el Element) OnPointer(fn func(PointerEvent)) Element {
 	if id := el.node(); id != 0 {
 		x := el.c.e.x(id)
-		x.onPointer = beforePointer(fn, x.onPointer)
+		x.onPointer, x.fingerPans = beforePointer(fn, x.onPointer), false
 		el.c.e.n(id).flags |= flagClickable
 	}
 	return el
@@ -1988,7 +2091,14 @@ func (el Element) Focus(options ...FocusOptions) {
 			return
 		}
 		moved := e.focused != id
-		e.setFocus(id, true)
+		// The ring shows as the last input left it, as the web's focus()
+		// shows it: after Tab or a key pressing a button, not after a
+		// press of the pointer, unless options say otherwise.
+		visible := e.focusVisible
+		if len(options) > 0 {
+			visible = (visible || options[0].FocusVisible) && !options[0].NoRing
+		}
+		e.setFocus(id, visible)
 		if moved && e.focused == id && e.pressed == 0 && (len(options) == 0 || !options[0].PreventScroll) {
 			e.revealFocus = true
 			e.wake()
@@ -1998,9 +2108,22 @@ func (el Element) Focus(options ...FocusOptions) {
 
 // FocusOptions say how Focus and AutoFocus give the focus, as the web's
 // FocusOptions: PreventScroll leaves the scroll containers around the
-// element where they are.
+// element where they are, and FocusVisible shows the focus ring, as Tab
+// would, also when the last input was the pointer: a focus moved by a
+// gamepad or a remote, which the app handles itself. The next press of
+// the pointer that moves the focus hides it.
+//
+// NoRing gives the focus with no ring, no FocusVisible style and no
+// tooltip, also when the last input was the keyboard's, as focusVisible:
+// false does on the web: for a pointer that chooses where the keyboard
+// goes on from without moving the focus itself, as it enters a row,
+// presses its secondary button on it or presses one that keeps the focus
+// where it is (KeepFocus). The next Tab shows the ring again. It wins over
+// FocusVisible.
 type FocusOptions struct {
 	PreventScroll bool
+	FocusVisible  bool
+	NoRing        bool
 }
 
 // Ref keeps the element in r, to reach it from elsewhere.

@@ -14,7 +14,10 @@ import (
 // take its type (Drag, OnDrop), with a copy of the element following the
 // pointer, or data to other apps and windows (DragData, OnDataDrop),
 // which the system drags with a picture of the element. A press that
-// drags is no click. Escape gives up a drag.
+// drags is no click. Escape gives up a drag. On a touch screen a finger
+// moving on a source scrolls what is around it; held still for a long
+// press, it lifts the source, which then drags as it moves, as Android's
+// lists and Flutter's reorder theirs.
 
 // dragStart is how far the pointer pressing a source moves before it
 // drags.
@@ -183,11 +186,15 @@ func (d *dragger) source(id nodeID) *dragSource {
 		delete(d.sources, id)
 		return nil
 	}
-	if n.flags&flagDisabled != 0 {
+	if d.e.disabledIn(id, 0) {
 		return nil
 	}
 	return s
 }
+
+func (d *dragger) lifts(id nodeID) bool { return d.source(id) != nil }
+
+func (d *dragger) dragging() bool { return d.active != nil }
 
 // press notes the source around what the pointer pressed at p: unless an
 // element inside it follows the pointer's moves itself, as a text input
@@ -199,6 +206,9 @@ func (d *dragger) press(p Point, button int) {
 	}
 	e := d.e
 	for id := e.deepHit(p); id != 0; id = e.n(id).parent {
+		if e.n(id).flags&flagDisabled != 0 {
+			return
+		}
 		if d.source(id) != nil {
 			d.src, d.gen, d.from = id, e.n(id).gen, p
 			return
@@ -334,6 +344,13 @@ func (d *dragger) target(dr *drops, p Point) (nodeID, *dropRecord) {
 	takes := func(r *dropRecord) bool { return r.takesValue(a.value) }
 	id, r := dr.at(p, takes)
 	if k, ok := a.shower.(targetKeeper); ok && id == 0 {
+		// Past the window's edge, a source that hears of a miss gets it
+		// (OnDragMissed), as a row torn out into a window of its own.
+		if !(Rect{0, 0, d.e.width, d.e.height}).Contains(p) {
+			if src := d.source(a.src); src != nil && src.missed != nil {
+				return 0, nil
+			}
+		}
 		if t := k.keeps(p); t != 0 {
 			if r = dr.record(t); r != nil && takes(r) {
 				return t, r
@@ -535,7 +552,7 @@ func (e *engine) taint(id nodeID) {
 }
 
 // cancelPress ends the press of the element pressed without a click, as
-// a drag takes it.
+// a drag takes it or it is disabled.
 func (e *engine) cancelPress(p Point) {
 	id := e.pressed
 	if id == 0 {
@@ -544,7 +561,7 @@ func (e *engine) cancelPress(p Point) {
 	e.pressed = 0
 	e.setState(id, statePressed, false)
 	if e.n(id).flags&flagRemoved == 0 {
-		e.pointerTo(id, PointerCancel, p, 0, 0)
+		e.pointerTo(id, PointerCancel, p, e.pressButton, 0)
 	}
 }
 
@@ -563,8 +580,8 @@ func (e *engine) preview(id nodeID, at Point) (image.Image, image.Point) {
 	m := &rr.Image
 	s := e.scale
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
+	for y := range h {
+		for x := range w {
 			px, py := int((r.X+float32(x))*s), int((r.Y+float32(y))*s)
 			if px < 0 || py < 0 || px >= m.W || py >= m.H {
 				continue

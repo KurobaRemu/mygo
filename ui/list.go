@@ -250,6 +250,7 @@ func List[T any, K comparable, V ListValue[T]](items V, key func(T) K, row func(
 		row(r.item, ListRow{r})
 	}
 	l.Role(RoleList)
+	l.ch.rangeTracked = itemsHaveRevision[T](items)
 	bindItems(l.Valid, items, l.setItems)
 	return l
 }
@@ -300,6 +301,12 @@ func newList[T any, K comparable](c *Context, key func(T) K, style, rowStyle sty
 		r := l.v.rowOfNode(target)
 		if r == nil {
 			return
+		}
+		// The list takes the keyboard focus, as Finder's and Explorer's
+		// do, so the keys act on the rows the menu acts on, as the paste
+		// key on what the menu cut.
+		if e := c.e; !e.x(el.id).keepFocusIn && !e.within(e.focused, el.id) {
+			e.setFocus(el.id, false)
 		}
 		if rx := c.e.ext[r.node]; rx != nil && rx.menuPress != nil {
 			return
@@ -477,6 +484,18 @@ func (l *ListElement[T, K]) setItems(list []T) {
 	l.v.setItems(len(list))
 	x := l.c.e.x(l.id)
 	x.setSize = len(list)
+}
+
+// itemsHaveRevision reports whether the collection's items are supplied
+// through a reactive value. A plain slice or an arbitrary callback may
+// expose edits the collection has not observed.
+func itemsHaveRevision[T any, V ListValue[T]](items V) bool {
+	switch any(items).(type) {
+	case *Signal[[]T], *Memo[[]T]:
+		return true
+	default:
+		return false
+	}
 }
 
 // bindItems calls set with items now and as they change: every time
@@ -692,8 +711,8 @@ func (l *ListElement[T, K]) Reveal(i int, y, h float32) {
 	if l.Valid() {
 		v := l.v
 		v.held = nil
-		v.want, v.wantPart, v.wantY, v.wantH = i, true, y, h
 		v.takeOver()
+		v.want, v.wantPart, v.wantY, v.wantH, v.wantFrames = i, true, y, h, 0
 		v.e.mark(v.id, dirtyWindow|dirtyPaint|dirtyAccess)
 	}
 }
@@ -841,6 +860,7 @@ func (l *ListElement[T, K]) ScrollToEnd() {
 func (l *ListElement[T, K]) Header(fn func(item T) bool) *ListElement[T, K] {
 	isHeader := func(i int) bool { return fn(l.items[i]) }
 	l.v.header = isHeader
+	l.ch.skip = isHeader
 	step := l.ch.step
 	l.ch.step = func(i int, k Key) int {
 		j := step(i, k)
@@ -851,6 +871,16 @@ func (l *ListElement[T, K]) Header(fn func(item T) bool) *ListElement[T, K] {
 		d := 1
 		if k == KeyEnd || j < i && k != KeyHome {
 			d = -1
+		}
+		if i >= 0 && (k == KeyPageUp || k == KeyPageDown) {
+			// A page ends before the header, if that moves at all.
+			to := j
+			for to != i && isHeader(to) {
+				to -= d
+			}
+			if to != i {
+				return to
+			}
 		}
 		for j >= 0 && j < n && isHeader(j) {
 			j += d

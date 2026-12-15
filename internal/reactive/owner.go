@@ -19,6 +19,34 @@ type Owner struct {
 	dead      int32
 	disposed  bool
 	disposing bool
+	// root is set on an owner made with NewRoot, which its maker
+	// disposes: an owner it was made under going does not take it.
+	root bool
+	// out and outSig hold this root's outside-value signal (outside.go),
+	// referenced weakly by out so an unclosed root goes once unreachable.
+	out    *outside
+	outSig *Signal[int]
+	// scope is the host context (ui's *Context) inherited by owners and
+	// entered while computations owned by this owner run.
+	scope any
+}
+
+// CurrentScope, EnterScope and ExitScope let the UI package associate an
+// Owner with its window's Context so memos, bindings and effects owned by
+// a window run with that window's Context current even when re-evaluated
+// outside a frame or from another window's handler.
+var (
+	CurrentScope func() any
+	EnterScope   func(scope any) int
+	ExitScope    func(saved int)
+)
+
+// SetScope associates o with a host context (e.g. a window's *ui.Context)
+// inherited by child owners and entered while computations owned by o run.
+func (o *Owner) SetScope(scope any) {
+	if o != nil {
+		o.scope = scope
+	}
 }
 
 // ownedThing is a memo or effect, or an owner made with NewOwner.
@@ -45,7 +73,11 @@ func currentOwner() *Owner {
 		return nil
 	}
 	if n.inner == nil {
-		n.inner = &Owner{depth: n.depth, up: n.owner, disposed: n.flags&disposed != 0}
+		var scope any
+		if n.owner != nil {
+			scope = n.owner.scope
+		}
+		n.inner = &Owner{depth: n.depth, up: n.owner, scope: scope, disposed: n.flags&disposed != 0}
 	}
 	rt.owner = n.inner
 	return n.inner
@@ -73,21 +105,25 @@ func (p *Owner) own(t ownedThing) {
 func NewOwner() *Owner {
 	o := &Owner{}
 	if p := currentOwner(); p != nil {
-		o.parent, o.up, o.depth = p, p, p.depth+1
+		o.parent, o.up, o.depth, o.scope = p, p, p.depth+1, p.scope
 		if p.disposed {
 			o.disposed = true
 			return o
 		}
 		p.own(ownedThing{owner: o})
+	} else if CurrentScope != nil {
+		o.scope = CurrentScope()
 	}
 	return o
 }
 
 // NewRoot returns an owner belonging to none: its maker disposes it.
 func NewRoot() *Owner {
-	o := &Owner{}
+	o := &Owner{root: true}
 	if p := currentOwner(); p != nil {
-		o.up, o.depth = p, p.depth+1
+		o.up, o.depth, o.scope = p, p.depth+1, p.scope
+	} else if CurrentScope != nil {
+		o.scope = CurrentScope()
 	}
 	return o
 }
@@ -149,12 +185,13 @@ func (n Node) Retry() { Retry(n) }
 func Retry(nodes ...Node) {
 	seen := map[*node]bool{}
 	Batch(func() {
+		var sources []*node
 		for _, n := range nodes {
 			if n.n == nil || n.n.flags&disposed != 0 || seen[n.n] {
 				continue
 			}
 			seen[n.n] = true
-			retrySources(n.n, seen)
+			sources = appendRetrySources(sources, n.n, seen)
 			n.n.flags |= dirty
 			switch n.n.kind {
 			case kindEffect:
@@ -166,12 +203,18 @@ func Retry(nodes ...Node) {
 				}
 			}
 		}
+		// A retry can flush the queue and change the links we just walked.
+		for _, src := range sources {
+			if src.flags&disposed == 0 && src.status&errored != 0 {
+				src.self.(asyncNode).retry()
+			}
+		}
 	})
 }
 
-// retrySources has the failed sources of n ask again, each once (seen):
-// memos compute when read next, an Async fetches again.
-func retrySources(n *node, seen map[*node]bool) {
+// appendRetrySources collects the failed Asyncs n read, each once, and
+// marks failed memos to compute when read next.
+func appendRetrySources(sources []*node, n *node, seen map[*node]bool) []*node {
 	for l := n.deps; l != nil; l = l.nextDep {
 		src := l.src
 		if src.status&errored == 0 || seen[src] {
@@ -180,12 +223,13 @@ func retrySources(n *node, seen map[*node]bool) {
 		seen[src] = true
 		switch src.kind {
 		case kindAsync:
-			src.self.(asyncNode).retry()
+			sources = append(sources, src)
 		case kindMemo:
-			retrySources(src, seen)
+			sources = appendRetrySources(sources, src, seen)
 			src.flags |= dirty
 		}
 	}
+	return sources
 }
 
 // Throw gives err to the innermost owner from o up that takes errors
@@ -441,6 +485,12 @@ func (o *Owner) Dispose() {
 		if p := o.parent; p != nil && !p.disposing {
 			p.dead++
 		}
+		if DisposedMemoDiagnostics && gone.exits != nil {
+			delete(gone.exits, o)
+		}
+		if DisposedMemoDiagnostics && (gone.memos != nil || gone.revived != nil) {
+			settleGone()
+		}
 	}()
 	o.disposeOwned()
 }
@@ -454,10 +504,16 @@ func (o *Owner) disposeOwned() {
 		return
 	}
 	o.disposing = true
+	if DisposedMemoDiagnostics {
+		gone.disposals++
+	}
 	prevObs, prevOwner, prevNode, prevUntracked, prevOwned := rt.observer, rt.owner, rt.ownerNode, rt.untracked, rt.owned
 	rt.observer, rt.owner, rt.ownerNode, rt.untracked, rt.owned = nil, nil, nil, true, false
 	defer func() {
 		o.disposing = false
+		if DisposedMemoDiagnostics {
+			gone.disposals--
+		}
 		rt.observer, rt.owner, rt.ownerNode, rt.untracked, rt.owned = prevObs, prevOwner, prevNode, prevUntracked, prevOwned
 	}()
 	var first any
@@ -528,6 +584,9 @@ func disposeNode(n *node) {
 	}
 	n.flags |= disposed
 	n.flags &^= dirty
+	if DisposedMemoDiagnostics && DisposedDepended != nil {
+		keepGone(n)
+	}
 	if n.flags&running == 0 {
 		unlinkDeps(n)
 	}

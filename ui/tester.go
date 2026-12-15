@@ -28,8 +28,9 @@ type Tester struct {
 	now  time.Time
 	from int
 	// writesFrom is the first of ownedWrites that are this Tester's,
-	// staticFrom of staticEffects, and storeFrom of storeWrites.
-	writesFrom, staticFrom, storeFrom int
+	// staticFrom of staticEffects, storeFrom of storeWrites, and
+	// disposedFrom of disposedMemos.
+	writesFrom, staticFrom, storeFrom, disposedFrom int
 	// held are the modifier keys held for the pointer's events
 	// (HoldModifiers).
 	held Modifiers
@@ -43,6 +44,8 @@ type Tester struct {
 
 // testHost is a Tester's window.
 type testHost struct {
+	// remakes counts what the view's Dynamics make anew (Remakes).
+	remakes *remakeLog
 	// text is the window's text system, set before it starts, or one of
 	// the Testers' (useTesterText).
 	text   *text.System
@@ -50,7 +53,9 @@ type testHost struct {
 	last   *scene.Scene
 	cursor style.CursorShape
 	input  platform.TextInputState
-	access *platform.AccessTree
+	// inputCalls counts the host's setTextInput calls.
+	inputCalls int
+	access     *platform.AccessTree
 	// told are the texts the access trees announced.
 	told []string
 	// alerts are the texts the access trees read out at once.
@@ -100,9 +105,12 @@ func (h *testHost) present(s *scene.Scene) {
 		h.damage.present(s)
 	}
 }
-func (h *testHost) setCursor(c style.CursorShape)          { h.cursor = c }
-func (h *testHost) setTextInput(t platform.TextInputState) { h.input = t }
-func (h *testHost) heard(said []string)                    { h.told = append(h.told, said...) }
+func (h *testHost) setCursor(c style.CursorShape) { h.cursor = c }
+func (h *testHost) setTextInput(t platform.TextInputState) {
+	h.inputCalls++
+	h.input = t
+}
+func (h *testHost) heard(said []string) { h.told = append(h.told, said...) }
 func (h *testHost) updateAccessibility(t *platform.AccessTree) {
 	h.access, h.told = t, append(h.told, t.Announcements...)
 	h.alerts = append(h.alerts, t.Alerts...)
@@ -128,9 +136,9 @@ func (h *testHost) pending() bool {
 	defer h.mu.Unlock()
 	return len(h.posted) > 0
 }
-func (h *testHost) clipboard() clipboard { return &h.clip }
-func (h *testHost) now() time.Time       { return h.clock }
-func (h *testHost) wakeAt(time.Time)     {}
+func (h *testHost) clipboard() clipboard    { return &h.clip }
+func (h *testHost) now() time.Time          { return h.clock }
+func (h *testHost) wakeAt(time.Time) func() { return nil }
 
 func (h *testHost) popupMenu(m *platform.Menu, x, y float32, chosen func(int)) bool {
 	if !h.native {
@@ -207,6 +215,10 @@ func watchGraph() {
 	reactive.UntrackedRead = reportUntracked
 	reactive.WriteInOwnedScope = reportOwnedWrite
 	reactive.StoreWrittenOutside = reportStoreWrite
+	if reactive.DisposedMemoDiagnostics {
+		reactive.DisposedRead = reportDisposedRead
+		reactive.DisposedDepended = reportDisposedDepended
+	}
 	reportStatic = reportStaticEffect
 }
 
@@ -243,7 +255,15 @@ func newTester(setup func(h *testHost), view func(), width, height float32, o Te
 		e.enableTouch()
 	}
 	e.setSize(width, height, e.scale)
+	if inspectorBuilt {
+		h.remakes = newRemakeLog(e)
+		h.remakes.record = true
+	}
 	t := &Tester{e: e, h: h, now: time.Unix(1_000_000, 0), from: len(untrackedReads), writesFrom: len(ownedWrites), staticFrom: len(staticEffects), storeFrom: len(storeWrites)}
+	if reactive.DisposedMemoDiagnostics {
+		t.disposedFrom = len(disposedMemos)
+		disposedFrom = t.disposedFrom
+	}
 	if !o.Now.IsZero() {
 		t.now = o.Now
 	}
@@ -252,6 +272,7 @@ func newTester(setup func(h *testHost), view func(), width, height float32, o Te
 		e.setPreferences(o.Preferences)
 	}
 	if o.Dark {
+		e.systemDark, e.systemDarkSet = true, true
 		e.setTheme(darkTheme)
 	}
 	if o.ReduceMotion {
@@ -347,6 +368,34 @@ func (t *Tester) StoreWrites() []string { return storeWrites[t.storeFrom:] }
 // early on a plain Go value before reading any signal does
 // (if !dragging { return }; x := pos.Get()).
 func (t *Tester) StaticEffects() []string { return staticEffects[t.staticFrom:] }
+
+// Remakes returns what the Dynamics and DynamicOns of the view made since
+// the Tester was made, in order: one Remake for each that ran, each frame
+// that laid out what it made, with where it was called, why it ran, and
+// the nodes made (with a list's rows, mounted as the frame lays out),
+// those of what showed that went at once and those that play their Exit.
+// A remake throws away what showed, its state and sizes with it; one
+// that happens where nothing changed, as for a key equal by identity
+// alone (RemakeSameKey), is what a test budgets:
+//
+//	n := len(tt.Remakes())
+//	settle()
+//	tt.Frame()
+//	for _, r := range tt.Remakes()[n:] {
+//		if r.Remade() {
+//			t.Errorf("%s made %d nodes anew (%s)", r.At, r.Made, r.Cause)
+//		}
+//	}
+//
+// Builds without the inspector (mygo_noinspector) count none: it returns
+// nil.
+func (t *Tester) Remakes() []Remake {
+	l := t.h.remakes
+	if l == nil {
+		return nil
+	}
+	return l.runs[:len(l.runs):len(l.runs)]
+}
 
 // Frame runs what was posted, moves the clock on by 16 ms, runs the
 // timers due by then, and lays out and paints a frame. Every step of a
@@ -707,6 +756,19 @@ func (t *Tester) Scroll(p Point, dx, dy float32) {
 	t.Frame()
 }
 
+// SendScroll scrolls at p as the platform tells ev: by ev.DX and ev.DY,
+// with its Precise, Momentum, Phase and Mods (its X and Y are p's), the
+// pointer moved there first. A test plays a touchpad's gesture with it,
+// ScrollBegan to ScrollEnded, and the momentum after.
+func (t *Tester) SendScroll(p Point, ev ScrollEvent) {
+	if e := t.e; !e.pointerIn || e.pointer != p {
+		t.pev(platform.SurfaceEvent{Kind: platform.PointerMove, X: float64(p.X), Y: float64(p.Y), Mods: platform.Modifiers(ev.Mods)})
+	}
+	t.e.event(platform.SurfaceEvent{Kind: platform.PointerScroll, X: float64(p.X), Y: float64(p.Y), DX: float64(ev.DX), DY: float64(ev.DY),
+		Precise: ev.Precise, Momentum: ev.Momentum, Phase: platform.ScrollPhase(ev.Phase), Mods: platform.Modifiers(ev.Mods)})
+	t.Frame()
+}
+
 // Key presses key with mods and lets go of it. While an input method
 // composes in the focus, a key without Ctrl or Super is the input
 // method's, as each platform's filter has it (Compose).
@@ -1018,7 +1080,10 @@ func (t *Tester) SetZoom(z float32) {
 	t.Frame()
 }
 
-// Image renders the last frame on the CPU, as the GPU's renderers draw it.
+// Image renders the last frame on the CPU, as the GPU's renderers draw it,
+// over the pages of the TestWebViews it shows (TestWebView.Page) as the
+// window shows pages under its content. The page of any other web view is
+// not in it: its element's hole shows what is behind the window.
 func (t *Tester) Image() *image.RGBA {
 	s := t.h.last
 	if s == nil {
@@ -1027,7 +1092,9 @@ func (t *Tester) Image() *image.RGBA {
 	var img raster.Image
 	img.Resize(s.Width, s.Height)
 	raster.Render(&img, s)
-	return &image.RGBA{Pix: img.RGBA(), Stride: 4 * img.W, Rect: image.Rect(0, 0, img.W, img.H)}
+	out := &image.RGBA{Pix: img.RGBA(), Stride: 4 * img.W, Rect: image.Rect(0, 0, img.W, img.H)}
+	t.drawPages(out, s)
+	return out
 }
 
 // SetFocused gives the window the keyboard or takes it away, as when the

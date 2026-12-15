@@ -57,6 +57,21 @@ ui.Toolbar(func() {
 }).Label("Format").Style(s.Width(s.Fill))
 ```
 
+Commands that belong in the menu rather than on the bar, as a toolbar's
+secondary ones, go there with `ui.ToolbarOverflow`, made inside the
+toolbar: its rows come after the controls that did not fit, set apart by
+a separator, and their `OnClick` runs as they are chosen. The overflow
+button then shows even where every control fits.
+
+```go
+ui.Toolbar(func() {
+	ui.Button("Bold").OnClick(app.bold)
+	ui.ToolbarOverflow(func(m *ui.Menu) {
+		m.Item("Reset layout").OnClick(app.resetLayout)
+	})
+})
+```
+
 ## Accessibility
 
 Assistive technology sees a toolbar (`RoleToolbar`), named by `Label`,

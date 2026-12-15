@@ -40,6 +40,17 @@ ui.Toolbar(func() {
 }).Label("Format").Style(s.Width(s.Fill))
 ```
 
+属于菜单而不属于工具栏的命令（例如工具栏的次要命令）用 `ui.ToolbarOverflow` 放进菜单，它在工具栏内调用：这些行排在放不下的控件之后，用分隔线隔开，选择时运行它们的 `OnClick`。此时即使所有控件都放得下，溢出按钮也会显示。
+
+```go
+ui.Toolbar(func() {
+	ui.Button("Bold").OnClick(app.bold)
+	ui.ToolbarOverflow(func(m *ui.Menu) {
+		m.Item("Reset layout").OnClick(app.resetLayout)
+	})
+})
+```
+
 ## 辅助功能
 
 辅助技术看到一个由 `Label` 命名的工具栏（`RoleToolbar`），其中包含它的控件。

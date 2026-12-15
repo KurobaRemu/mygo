@@ -156,6 +156,33 @@ mygo.NewNotification(mygo.NotificationOptions{
 }).Show()
 ```
 
+`Level` sets how much a notification interrupts. The default,
+`mygo.NotificationActive`, shows a banner and plays the sound.
+`mygo.NotificationPassive` puts the notification straight into the
+system's notification history, with no banner and no sound, also while the
+app is in the foreground: for an app that already alerted the user in its
+own window, as a tray app's panel that a Focus does not hide, and still
+keeps each event for a user who was away. Without it, the user would see
+two alerts:
+
+```go
+showAlertPanel(event) // the app's own alert
+mygo.NewNotification(mygo.NotificationOptions{
+	ID:    "event:" + event.ID,
+	Title: "Blocked",
+	Body:  event.Summary,
+	Level: mygo.NotificationPassive, // to Notification Center only
+}).Show()
+```
+
+| Level | macOS 12+, iOS 15+ | Android | Windows | Linux |
+| --- | --- | --- | --- | --- |
+| `NotificationActive` | `interruptionLevel` active: a banner and the sound | the default channel | a balloon, shown as a toast | the notification |
+| `NotificationPassive` | `interruptionLevel` passive: Notification Center only | a channel of minimum importance: the shade only, no status bar icon, sound or pop-up | a balloon without sound: its toast still pops up, as balloons have no history-only mode | ignored: the notification |
+| `NotificationTimeSensitive` | `interruptionLevel` time-sensitive: through a Focus that allows it, with the `com.apple.developer.usernotifications.time-sensitive` entitlement | as active | as active | ignored: the notification |
+
+Older macOS and iOS versions ignore the level.
+
 ### Sender avatars on macOS
 
 An incoming direct message can supply a sender to display a prominent
@@ -241,6 +268,24 @@ mygo.Shell.PreviewItem(path)                   // Quick Look, as the space bar d
 mygo.Shell.Beep()
 ```
 
+Use `RevealItem` when you need to report an error selecting a file or
+directory in its parent folder. A relative path starts at the working
+directory. An empty path or a missing item fails before the request reaches
+the file manager.
+
+```go
+if err := mygo.Shell.RevealItem(path); err != nil {
+	log.Printf("Cannot show %q in its folder: %v", path, err)
+}
+```
+
+A nil error means the system accepted the request. Finder and Explorer
+may still be opening their windows. On Linux, if the desktop lacks
+`org.freedesktop.FileManager1.ShowItems`, opening the parent folder
+without a selection counts as success. A refusal from the file manager
+or a failure to open the folder returns an error. On phones and in
+browsers the error matches `errors.ErrUnsupported`.
+
 `TrashItem` fails and leaves the item where it is when it cannot go to
 the trash. On Windows that is an item too big for the recycle bin, or on
 a drive without one, as network shares and many removable drives are,
@@ -312,6 +357,54 @@ Each app has the `Name` the system shows, in the user's language, an
 goroutine, and returns in tens of milliseconds. Drawing icons takes a few
 milliseconds each, on the main thread: draw those that show, and keep
 them.
+
+### Starting a new process
+
+`Shell.LaunchAppWithOptions(app, opts)` behaves like `LaunchApp` when
+`Args` and `Dir` are empty and `Env` is nil. Setting any of them, even
+`Env: []string{}`, requests a new process. To start one by path without
+listing installed apps, use `LaunchExecutable`. It starts a new process
+even with zero options.
+
+```go
+opts := mygo.LaunchOptions{
+	Args: []string{"--open", "meeting notes.txt"},
+	Env:  append(os.Environ(), "EDITOR_MODE=review"),
+	Dir:  projectDir,
+}
+err := mygo.Shell.LaunchExecutable(editorPath, opts)
+```
+
+The executable path is relative to the caller's working directory if
+it isn't absolute. MyGo never searches `PATH`. Each argument goes to the
+program as one value, without shell expansion. Leave off the program
+name and any quoting you would use in a terminal.
+
+`Env` follows Go's `os/exec` rules. A nil slice inherits the environment
+and setting `Dir` then updates `PWD` on macOS and Linux. A non-nil slice
+replaces the environment with the given `KEY=value` pairs, last value
+per key winning. An empty slice inherits nothing. Windows adds
+`SYSTEMROOT` if missing. Choose the executable and the variables you
+pass to it in trusted Go code.
+
+- **macOS** accepts executables and `.app` bundles. A bundle starts through
+  LaunchServices as a new instance, as `open -n` does, and asks for privacy
+  permissions as itself. It starts in `/`, so `Dir` returns an error
+  matching `errors.ErrUnsupported`: launch the executable in
+  `Contents/MacOS` instead. Its `Env` is added to the environment, not
+  replacing it. The call returns once the app has checked in with
+  LaunchServices, without holding the main thread. An executable runs
+  directly and doesn't request focus. Activating a running app can't change
+  its arguments, environment or working directory.
+- **Windows** needs a path to an `.exe`. Go quotes arguments for programs
+  using the usual `CommandLineToArgvW` rules. Start menu items, shortcuts
+  and batch files cannot take these options.
+- **Linux** needs the executable itself. Use `LaunchApp` for a `.desktop`
+  entry. MyGo leaves its `Exec` line and D-Bus activation to GIO.
+
+Unsupported targets return an error matching `errors.ErrUnsupported`.
+The call reports startup errors and returns without waiting for exit.
+The program may itself forward the request to a running instance and quit.
 
 ## Displays
 
@@ -437,6 +530,15 @@ threads, and on hybrid processors moves them to the efficiency cores.
 to Windows again, so an app that shows its window again is treated as
 Windows treats any other. Linux desktops do not slow an app out of sight,
 and do nothing for `KeepRunning`.
+
+Phones suspend an app soon after it leaves the screen, which drops the
+connection of an SSH session or a transfer the user just started.
+`KeepRunning` gives it time to finish there: on iOS a background task
+(`beginBackgroundTask`), about 30 seconds, ended before iOS suspends the
+app; on Android a short foreground service, about 3 minutes, whose
+notification shows the reason. Android starts one only while the app is
+in front, so hold it as the work starts. Work that can wait for the system
+belongs to the background plugin.
 
 On Linux, `OnLockScreen` is called when the screen saver starts,
 which usually locks the screen, and `IdleTime` is 0 on desktops that do not
@@ -587,6 +689,12 @@ request:
    scripts; on macOS those of System Settings > Network > Proxies, read
    by CFNetwork, with setup scripts; on Linux GIO's default proxy
    resolver, as WebKitGTK. Without an answer, requests go direct.
+
+Apps with their own proxy selection can use `netproxy.System(req.URL)`
+in a custom `http.Transport.Proxy` function. It goes straight to the
+system resolver, so the app can apply its own overrides and bypass rules
+before asking the system. It returns `nil` for a direct connection,
+including loopback.
 
 The system's answer for a scheme and host is kept for 5 seconds, so
 turning the proxy on or off, or changing it, applies to the requests that
@@ -834,3 +942,69 @@ the keys the user gave it stay. Without one it is the accelerator.
 the user changes the keys; it gets them as the desktop writes them, so show
 them as they are. Where the app takes the keys itself (macOS, Windows, X11)
 it is not called, and the shortcut has its accelerator's keys.
+
+## Testing
+
+Package `apptest` runs an app's own tests on a fake desktop, so that the
+code wiring the app to the system is tested as it is: the functions that
+show dialogs and notifications, set the badge, open URLs and make windows.
+Nothing shows on the screen, and only tests import it, so a built app links
+none of it. `apptest.Run` in `TestMain` runs the tests inside the app, with
+`App.Run` on the main goroutine, as `main` runs the app:
+
+```go
+func TestMain(m *testing.M) {
+	os.Exit(apptest.Run(m))
+}
+```
+
+A test answers the dialogs the app will show, calls the app's own
+function, and reads what it asked of the desktop:
+
+```go
+func TestArchive(t *testing.T) {
+	apptest.Reset()
+	apptest.AnswerOpen([]string{"a.pdf"})                // the picker returns this
+	apptest.AnswerMessage(mygo.MessageResult{Button: 1}) // Delete
+	app.archiveSelected()                                // the app's real function
+
+	got := apptest.Dialogs() // the picker, then the question
+	if len(got) != 2 || got[1].Message.Parent != app.main {
+		t.Fatalf("dialogs = %+v", got)
+	}
+	if got := apptest.Badge(); got != "3" {
+		t.Errorf("badge = %q", got)
+	}
+}
+```
+
+- **Dialogs.** `AnswerOpen`, `AnswerSave` and `AnswerMessage` answer the
+  next dialog of their kind, one call per dialog, in order; a dialog
+  without an answer is canceled, a message dialog as Escape does, which
+  chooses its `CancelButton`. `Dialogs` returns those shown, each with the
+  options it showed (`Open`, `Save` or `Message`, with its `Parent`) and
+  whether an answer was given.
+- **Notifications.** `Notifications` returns those shown and not closed,
+  in order, with their IDs; `ClickNotification(id)` clicks one as the user
+  does and returns once the app's `OnClick` and `App.OnNotificationClick`
+  listeners ran, and an ID the app did not show is one of an earlier run.
+  `FailNotifications(mygo.ErrNotificationsDenied)` has them refused.
+- **File manager.** `Revealed` records requests from `Shell.RevealItem`
+  (absolute paths) and `Shell.ShowItemInFolder` (paths as given).
+  `FailReveals(err)` makes `RevealItem` report an error until
+  `FailReveals(nil)` restores normal replies.
+- **App launches.** `Launches` records the path and options without
+  starting anything. `NewProcess` tells whether a new process was requested.
+- **The rest.** `Badge` is the text `App.SetBadgeCount` and
+  `App.Dock.SetBadge` put on the icon, `OpenedURLs` the URLs of
+  `Shell.OpenExternal`, `Trashed` the paths of `Shell.TrashItem`, which
+  stay where they are, and `Windows` the windows the app created, closed
+  ones too.
+
+The tests share the app and its process. `Reset` forgets the dialogs, the
+answers left, the URLs, the launches, the revealed and trashed paths and the windows,
+so that a test reads only its own. The app keeps its windows,
+notifications and badge. It keeps running when its last window
+closes, as one with an `App.OnWindowAllClosed` listener does; a test that
+quits it ends it for the tests after it. Views of native UI are tested
+with a [`Tester`](ui/testing.md).

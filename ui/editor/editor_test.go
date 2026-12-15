@@ -195,6 +195,44 @@ func TestCodeEditorNewline(t *testing.T) {
 	ct.want("def f():\n    |")
 }
 
+func TestCodeEditorNewlineNoExtendCommentsAtEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, lang, input, want string
+	}{
+		{"go", "go", "\t// done|", "\t// done\n\t|"},
+		{"python", "python", "    # done|", "    # done\n    |"},
+		{"lua", "lua", "-- done|", "-- done\n|"},
+		{"trailing spaces", "go", "// done|  ", "// done\n|  "},
+		{"selected tail", "go", "\t// done[ with more]", "\t// done\n\t|"},
+		{"split line comment", "go", "\t// call(|)", "\t// call(\n\t// |)"},
+		{"split trailing comment", "python", "if x: # note|more", "if x: # note\n    # |more"},
+		{"trailing comment at end", "go", "\tif x { // done|", "\tif x { // done\n\t\t|"},
+		{"code between braces", "go", "func main() {|}", "func main() {\n\t|\n}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := newEditorTest(t, tc.lang, tc.input)
+			ct.st.NoExtendCommentsAtEnd = true
+			ct.tt.Frame()
+			ct.key(0, ui.KeyEnter)
+			ct.want(tc.want)
+		})
+	}
+}
+
+func TestCodeEditorNewlineNoExtendCommentsAtEndMultipleCarets(t *testing.T) {
+	const input = "\t// first|\n\t// cal|l()\n\tif x {|}"
+	const want = "\t// first\n\t|\n\t// cal\n\t// |l()\n\tif x {\n\t\t|\n\t}"
+	ct := newEditorTest(t, "go", input)
+	ct.st.NoExtendCommentsAtEnd = true
+	ct.tt.Frame()
+	ct.st.Run(Newline)
+	ct.want(want)
+	ct.st.Run(Undo)
+	ct.want(input)
+	ct.st.Run(Redo)
+	ct.want(want)
+}
+
 func TestCodeEditorNewlineKeepsClosersInLineComments(t *testing.T) {
 	for _, tc := range []struct {
 		name, lang, input, want string
@@ -347,7 +385,7 @@ func TestCodeEditorScrollbarStyle(t *testing.T) {
 // paints the track, then the marks, then the thumb.
 func TestCodeEditorScrollbarTrackUnderMarks(t *testing.T) {
 	var old, nw strings.Builder
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		line := fmt.Sprintf("line %d\n", i)
 		old.WriteString(line)
 		if i == 150 {
@@ -372,6 +410,77 @@ func TestCodeEditorScrollbarTrackUnderMarks(t *testing.T) {
 	// Below the change, the track shows.
 	if got := img.RGBAAt(800-14+1, 400); style.RGBA(got.R, got.G, got.B, float32(got.A)/255) != track {
 		t.Errorf("the track at y 400 is %v, want %v", got, track)
+	}
+}
+
+// NoScrollbarCarets removes the caret marks alone, leaving the thumb and
+// diagnostics. The default keeps the carets' overview on the vertical bar.
+func TestCodeEditorNoScrollbarCarets(t *testing.T) {
+	ct := newEditorTest(t, "", "|"+strings.Repeat("line\n", 200))
+	ct.tt.SetScale(1)
+	ct.st.Scrollbar = ScrollbarStyle{TrackWidth: 14, ThumbWidth: 10}
+	ct.st.SetDiagnostics(ct.st.Buffer.Version(), []Diagnostic{{Start: ct.st.Buffer.Offset(Pos{Line: 150}), Severity: SeverityError}})
+	ct.st.KeepScrollbars = true
+	ct.tt.Move(-10, -10)
+	ct.tt.Frame()
+
+	span := float32(ct.st.ed.scrollMax()) + ct.st.ed.viewH
+	y := func(line int) int {
+		return int(float32(ct.st.ed.view.heights.top(line)) / span * 400)
+	}
+	pixel := func(x, y int) style.Color {
+		c := ct.tt.Image().RGBAAt(x, y)
+		return style.RGBA(c.R, c.G, c.B, float32(c.A)/255)
+	}
+	thumbY := int(ct.st.ed.barIn(ui.Rect{W: 600, H: 400}, false).thumbRect().Y) + 10
+	thumb := pixel(595, thumbY)
+	if thumb.A == 0 {
+		t.Fatal("the kept scrollbar has no thumb")
+	}
+	barPixels := func() []uint32 {
+		img := ct.tt.Image()
+		var px []uint32
+		for y := range 400 {
+			for x := 586; x < 600; x++ {
+				c := img.RGBAAt(x, y)
+				px = append(px, uint32(c.R)<<24|uint32(c.G)<<16|uint32(c.B)<<8|uint32(c.A))
+			}
+		}
+		return px
+	}
+	withCarets := barPixels()
+	ct.st.NoScrollbarCarets = true
+	ct.tt.Frame()
+	withoutCarets := barPixels()
+	if slices.Equal(withCarets, withoutCarets) {
+		t.Fatal("NoScrollbarCarets did not remove the caret mark")
+	}
+	for row, col := 0, 0; row < 400; row++ {
+		if row == y(0) || row == y(0)+1 || row == y(150) || row == y(150)+1 {
+			continue
+		}
+		for col = range 14 {
+			if got, want := withoutCarets[row*14+col], withCarets[row*14+col]; got != want {
+				t.Fatalf("NoScrollbarCarets changed other scrollbar pixels at %d,%d: %#x, want %#x", row, col+586, got, want)
+			}
+		}
+	}
+	if got := pixel(595, thumbY); got != thumb {
+		t.Fatalf("NoScrollbarCarets changed the thumb: %v, want %v", got, thumb)
+	}
+	if got, want := pixel(599, y(150)+1), ct.st.ed.theme.Error; got != want {
+		t.Errorf("NoScrollbarCarets changed the diagnostic mark: %v, want %v", got, want)
+	}
+}
+
+// The diff viewer's sides, which have no NoScrollbarCarets, keep the
+// carets' marks.
+func TestDiffViewScrollbarCarets(t *testing.T) {
+	d := &DiffState{Old: NewBuffer("a"), New: NewBuffer("b")}
+	for _, old := range []bool{false, true} {
+		if d.sideOptions(old).noScrollbarCarets {
+			t.Errorf("the diff viewer's side (old %v) hides the carets' marks", old)
+		}
 	}
 }
 
@@ -741,6 +850,44 @@ func TestCodeEditorMultiCursorPaste(t *testing.T) {
 		dst.key(ui.Cmd, ui.KeyV)
 		dst.want("xa\nb|\nyc\nd|")
 	})
+
+	t.Run("selection-of-copied-text", func(t *testing.T) {
+		// A whole line copied, then the same text copied as a selection,
+		// pastes inline: the clipboard is what was copied last.
+		ct := newEditorTest(t, "", "o|ne\ntwo")
+		ct.key(ui.Cmd, ui.KeyC)
+		ct.st.Select(0, 4) // "one\n"
+		ct.key(ui.Cmd, ui.KeyC)
+		dst := newEditorTest(t, "", "a|b")
+		dst.tt.SetClipboard(ct.tt.Clipboard())
+		dst.key(ui.Cmd, ui.KeyV)
+		dst.want("aone\n|b")
+	})
+
+	t.Run("other-text-of-same-length", func(t *testing.T) {
+		// Text from elsewhere as long as what was copied pastes as itself.
+		src := newEditorTest(t, "", "o|ne\ntwo")
+		src.key(ui.Cmd, ui.KeyC)
+		dst := newEditorTest(t, "", "a|b")
+		dst.tt.SetClipboard("six\n")
+		dst.key(ui.Cmd, ui.KeyV)
+		dst.want("asix\n|b")
+	})
+
+	t.Run("large-whole-line", func(t *testing.T) {
+		big := strings.Repeat("x", 2<<20)
+		src := newEditorTest(t, "", "|"+big)
+		src.key(ui.Cmd, ui.KeyC)
+		if got := src.tt.Clipboard(); got != big+"\n" {
+			t.Fatalf("clipboard len = %d, want %d", len(got), len(big)+1)
+		}
+		dst := newEditorTest(t, "", "a|b")
+		dst.tt.SetClipboard(src.tt.Clipboard())
+		dst.key(ui.Cmd, ui.KeyV)
+		if got, want := written(t, dst.st.Buffer), big+"\nab"; got != want {
+			t.Fatalf("pasted %d bytes, want the line above: %d", len(got), len(want))
+		}
+	})
 }
 
 func TestCodeEditorComposition(t *testing.T) {
@@ -801,6 +948,60 @@ func TestCodeEditorComposingEnter(t *testing.T) {
 	ct.tt.Type("に")
 	ct.key(0, ui.KeyEnter)
 	ct.want("aに\n|b")
+}
+
+func TestCodeEditorComposingState(t *testing.T) {
+	var zero State
+	if zero.Composing() {
+		t.Fatal("zero State must not report Composing")
+	}
+	if s, e, ok := zero.MarkedRange(); ok || s != 0 || e != 0 {
+		t.Fatalf("zero State MarkedRange = (%d, %d, %v), want (0, 0, false)", s, e, ok)
+	}
+
+	ct := newEditorTest(t, "", "中文|!")
+	if ct.st.Composing() {
+		t.Fatal("expected Composing false before IME composition")
+	}
+	if _, _, ok := ct.st.MarkedRange(); ok {
+		t.Fatal("expected MarkedRange ok=false before IME composition")
+	}
+
+	ct.tt.Compose("nihao", 5)
+	if !ct.st.Composing() {
+		t.Fatal("expected Composing true while composing")
+	}
+	wantStart := len("中文")
+	wantEnd := wantStart + len("nihao")
+	if s, e, ok := ct.st.MarkedRange(); !ok || s != wantStart || e != wantEnd {
+		t.Fatalf("MarkedRange = (%d, %d, %v), want (%d, %d, true)", s, e, ok, wantStart, wantEnd)
+	}
+
+	// Updating preedit updates the byte range.
+	ct.tt.Compose("你好", 2)
+	wantEnd = wantStart + len("你好")
+	if s, e, ok := ct.st.MarkedRange(); !ok || s != wantStart || e != wantEnd {
+		t.Fatalf("updated MarkedRange = (%d, %d, %v), want (%d, %d, true)", s, e, ok, wantStart, wantEnd)
+	}
+
+	// Committing clears composing state.
+	ct.tt.Type("你好")
+	if ct.st.Composing() {
+		t.Fatal("expected Composing false after commit")
+	}
+	if _, _, ok := ct.st.MarkedRange(); ok {
+		t.Fatal("expected MarkedRange ok=false after commit")
+	}
+
+	// Cancelling composition (empty marked text) also clears composing state.
+	ct.tt.Compose("abc", 3)
+	if !ct.st.Composing() {
+		t.Fatal("expected Composing true for second composition")
+	}
+	ct.tt.Compose("", 0)
+	if ct.st.Composing() {
+		t.Fatal("expected Composing false after cancel")
+	}
 }
 
 func TestCodeEditorFind(t *testing.T) {
@@ -919,6 +1120,50 @@ func TestCodeEditorFold(t *testing.T) {
 	ct.run(UnfoldAll)
 	if h.total() != before {
 		t.Fatalf("unfolded height %v of %v", h.total(), before)
+	}
+}
+
+func TestCodeEditorNoFolding(t *testing.T) {
+	ct := newEditorTest(t, "", "|one\n  two\nthree")
+	ct.st.Bindings = []Binding{{Key: ui.KeyF2, Command: Fold}}
+	ct.st.NoFolding = true
+	ct.tt.Frame()
+	ct.key(0, ui.KeyF2)
+	if got := ct.st.Folded(); len(got) != 0 {
+		t.Fatalf("Fold with NoFolding folded %v", got)
+	}
+	ct.key(ui.Cmd, ui.KeyK)
+	ct.key(ui.Cmd, ui.Key0)
+	if got := ct.st.Folded(); len(got) != 0 {
+		t.Fatalf("Fold All with NoFolding folded %v", got)
+	}
+	if ct.st.Run(Fold) {
+		t.Fatal("Fold ran with NoFolding")
+	}
+	// Every command that folds, but none that unfolds.
+	for cmd := Fold; cmd <= FoldLevel9; cmd++ {
+		ct.st.Run(SelectAll)
+		ct.st.Run(cmd)
+		if got := ct.st.Folded(); len(got) != 0 {
+			t.Fatalf("%v with NoFolding folded %v", cmd, got)
+		}
+	}
+	ct.st.SetSelections(Selection{})
+	for _, cmd := range []Command{Unfold, ToggleFold, UnfoldAll, UnfoldRecursive} {
+		ct.st.Fold(0)
+		if got := ct.st.Folded(); !slices.Equal(got, []int{0}) {
+			t.Fatalf("State.Fold with NoFolding folded %v, want [0]", got)
+		}
+		if !ct.st.Run(cmd) || len(ct.st.Folded()) != 0 {
+			t.Fatalf("%v with NoFolding left %v folded", cmd, ct.st.Folded())
+		}
+	}
+	ct.st.NoFolding = false
+	ct.tt.Frame()
+	ct.key(ui.Cmd, ui.KeyK)
+	ct.key(ui.Cmd, ui.Key0)
+	if got := ct.st.Folded(); !slices.Equal(got, []int{0}) {
+		t.Fatalf("Fold All folded %v, want [0]", got)
 	}
 }
 
@@ -1170,6 +1415,53 @@ func TestCodeEditorGutterDigits(t *testing.T) {
 	}
 	if got := origin(1, 10); got != two {
 		t.Errorf("with one gutter digit, text origin at 10 lines = %v, want two digits' %v", got, two)
+	}
+}
+
+// GutterPadding moves the text's origin without widening the gutter itself.
+func TestCodeEditorGutterPadding(t *testing.T) {
+	ct := newEditorTest(t, "", "first\nsecond\nthird")
+	st, ed := ct.st, &ct.st.ed
+	if got := st.TextX() - ed.gutterW; got != 4 {
+		t.Fatalf("default gutter padding = %v, want 4", got)
+	}
+	gutterWidth := ed.gutterW
+	clickedLine := -1
+	st.OnGutterClick = func(line int) { clickedLine = line }
+	st.GutterPadding = 16
+	ct.tt.Frame()
+	if got := st.TextX() - ed.gutterW; got != 16 {
+		t.Fatalf("configured gutter padding = %v, want 16", got)
+	}
+	if ed.gutterW != gutterWidth {
+		t.Fatalf("gutter width = %v, want unchanged %v", ed.gutterW, gutterWidth)
+	}
+	caret, ok := st.Rect(st.Buffer.Offset(Pos{Line: 1}))
+	if !ok || caret.X != st.TextX() {
+		t.Fatalf("line starts at %+v, want text origin %v", caret, st.TextX())
+	}
+
+	ct.tt.ClickAt(ed.gutterW-4, ed.r.Y+st.ed.view.lineHeight*1.5)
+	if clickedLine != 1 {
+		t.Fatalf("gutter click line = %d, want 1", clickedLine)
+	}
+	ct.tt.ClickAt(st.TextX()+1, ed.r.Y+st.ed.view.lineHeight*1.5)
+	if got := st.CursorPos(); got.Line != 1 || got.Col != 0 {
+		t.Fatalf("text click caret = %+v, want line 1 column 0", got)
+	}
+
+	st.GutterPadding = -1
+	ct.tt.Frame()
+	if st.TextX() != ed.gutterW {
+		t.Fatalf("negative gutter padding: origin = %v, want the gutter's edge %v", st.TextX(), ed.gutterW)
+	}
+
+	st.GutterPadding = 0
+	st.LineNumbers = LineNumbersOff
+	st.NoFolding = true
+	ct.tt.Frame()
+	if ed.gutterW != 0 || st.TextX() != 8 {
+		t.Fatalf("without a gutter, origin = %v and gutter = %v, want 8 and 0", st.TextX(), ed.gutterW)
 	}
 }
 

@@ -39,6 +39,12 @@ type Options struct {
 	Theme *Theme
 	// Extensions is the syntax read beyond CommonMark: Default when zero.
 	Extensions parser.Extensions
+	// PreserveLineBreaks shows a soft break within a paragraph as a line
+	// break rather than a space, as CommonMark reads it: the lines a
+	// chat's message was written in keep their own lines. The paragraphs
+	// of lists and quotes show them alike, and the text copied keeps
+	// them, the Markdown copied as hard breaks. The source is untouched.
+	PreserveLineBreaks bool
 
 	// OnLink, when set, handles a click on a link, given its destination.
 	// Without it, links to http, https and mailto addresses open in the
@@ -347,7 +353,7 @@ func build(c *ui.Context, src func() string, streaming func() bool, o *Options) 
 	if o == nil {
 		o = &defaultOptions
 	}
-	st := &viewState{c: c, o: o, revealed: ui.NewSignal(false), tick: ui.NewSignal(0)}
+	st := &viewState{c: c, o: o, revealed: ui.NewSignal(false), tick: ui.NewSignal(0).OwnedWrite()}
 	// The theme as the view is made: its colors are the palette's, which
 	// follow the window's theme.
 	st.th = resolve(o.Theme, DefaultTheme(ui.Untrack(c.Theme)))
@@ -443,23 +449,31 @@ func (st *viewState) update(text string, streaming bool) {
 		// it arrives and at the frame after.
 		st.reveal.last = now
 	}
-	shown, revealing := st.reveal.step(now, text, streaming, st.o.Reveal)
+	// Whether text extends what showed, compared once here: step and
+	// the document need the same verdict, and over a stream each
+	// comparison scans the shown prefix.
+	edited := st.reveal.shown > len(text) || !strings.HasPrefix(text, st.reveal.src[:st.reveal.shown])
+	shown, revealing := st.reveal.step(now, text, streaming, st.o.Reveal, edited)
 	st.doc.SetStreaming(streaming || revealing)
-	if old, now := st.doc.Source(), text[:shown]; !strings.HasPrefix(now, old) {
+	old := st.doc.Source()
+	extended := !edited || strings.HasPrefix(text, old)
+	if !extended {
 		// An edit, not more of the text. One as a task checked keeps the
 		// rows of the blocks where they were, and the elements and the
 		// focus in them: they show what the blocks are now. A text with
 		// nothing in common at its start is another document, whose
 		// blocks' rows are new.
-		if now == "" || now[0] != old[0] {
+		if shown == 0 || text[0] != old[0] {
 			st.gen++
 		}
 		if st.o.Anchor != nil {
 			// The anchor, in the new document.
 			st.anchor = ui.Untrack(st.o.Anchor)
 		}
+		st.doc.Set(text[:shown])
+	} else {
+		st.doc.Append(text[len(old):shown])
 	}
-	st.doc.Set(text[:shown])
 	st.fade = st.reveal.fadeAt(now, st.c.Preferences().ReduceMotion, st.o.Reveal)
 	st.numberNotes()
 	st.pass++
@@ -531,7 +545,10 @@ type blockRow struct {
 	number *ui.Signal[int]
 	task   *ui.Signal[parser.Task]
 	label  *ui.Signal[string]
-	line   int
+	// taskRev and taskEnd key the label cache above: the revision
+	// and end of the item's first paragraph when it was taken.
+	taskRev uint32
+	taskEnd int
 	// A list's markers' width.
 	width *ui.Signal[float32]
 	// The text of HTML and math blocks.
@@ -756,7 +773,7 @@ func (st *viewState) syncPara(r *blockRow, j int, base spanStyle) bool {
 		st.texts = append(st.texts, textRow{r, j})
 	}
 	fading := st.fade != nil && st.fade(max(b.End-1, b.Start)) < 1
-	if r.built && r.rev == b.Revision() && r.end == b.End && r.base == base && !r.para.fading && !fading && !b.Healed() && st.sameResolved(j, &r.para) {
+	if r.built && r.rev == b.Revision() && r.end == b.End && r.base == base && !r.para.fading && !fading && !b.Healed() && r.para.lines == st.o.PreserveLineBreaks && st.sameResolved(j, &r.para) {
 		return false
 	}
 	r.rev, r.end, r.base, r.built = b.Revision(), b.End, base, true
@@ -777,6 +794,7 @@ func (st *viewState) syncPara(r *blockRow, j int, base spanStyle) bool {
 	if sb.resolvers != 0 {
 		sb.resolve = st.o.resolveInline
 	}
+	sb.lines = st.o.PreserveLineBreaks
 	sb.build(&r.para, base)
 	st.syncPieces(r)
 	if r.plain != nil {
@@ -1262,9 +1280,18 @@ func (st *viewState) syncList(r *blockRow, j int, base spanStyle) {
 		ib := d.Block(k)
 		item.number.Set(n)
 		item.task.Set(ib.Task)
-		item.line = lineAt(d.Source(), ib.Start)
 		if ib.Task != parser.NoTask {
-			item.label.Set(st.taskName(k))
+			// The label is its first paragraph's plain text, kept
+			// until that paragraph changes, as syncPara keeps spans.
+			rev, end := uint32(0), 0
+			if k+1 < ib.Next && d.Block(k+1).Kind == parser.Paragraph {
+				d.Inlines(k + 1)
+				rev, end = d.Block(k+1).Revision(), d.Block(k+1).End
+			}
+			if rev != item.taskRev || end != item.taskEnd {
+				item.taskRev, item.taskEnd = rev, end
+				item.label.Set(st.taskName(k))
+			}
 		}
 		st.syncKids(item, k, b.Tight, base)
 		items.add(item)
@@ -1369,7 +1396,7 @@ func (st *viewState) checkBox(item *blockRow) {
 		if onTask := st.o.OnTask; onTask != nil {
 			// A control, which asks the app for the other state: the
 			// source decides what it shows.
-			cb.Focusable().OnClick(func() { onTask(item.line, item.task.Peek() != parser.Checked) })
+			cb.Focusable().OnClick(func() { onTask(lineAt(st.doc.Source(), item.key.start), item.task.Peek() != parser.Checked) })
 		} else {
 			cb.ReadOnly(true)
 		}
