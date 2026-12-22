@@ -4,6 +4,7 @@ package mygo
 
 import (
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -29,9 +30,11 @@ func TestDeviceOnDesktop(t *testing.T) {
 	// The screen may turn as it likes, whatever the app says.
 	SetOrientations(OrientationLandscape)
 
-	// The share sheet is not there on a desktop.
-	if err := Share(ShareOptions{Text: "a link"}); !errors.Is(err, errors.ErrUnsupported) {
-		t.Errorf("Share = %v, want %v", err, errors.ErrUnsupported)
+	// On a desktop the share sheet is a window's: none is focused here.
+	if FocusedWindow() == nil {
+		if err := Share(ShareOptions{Text: "a link"}); !errors.Is(err, ErrNoWindow) {
+			t.Errorf("Share = %v, want %v", err, ErrNoWindow)
+		}
 	}
 
 	// A computer does not know its battery.
@@ -42,4 +45,33 @@ func TestDeviceOnDesktop(t *testing.T) {
 	// A window without a navigation bar takes no buttons.
 	w, _ := testWindow(t, WindowOptions{})
 	SetBarItems(w, BarItem{Title: "Probe"})
+}
+
+// Shared text stays intact. Only a separate web link or a whole URL fills
+// URL, and an empty share or a removed listener delivers nothing.
+func TestOnOpenShare(t *testing.T) {
+	var got []IncomingShare
+	off := App.OnOpenShare(func(s IncomingShare) { got = append(got, s) })
+	defer off()
+	onMain(func() {
+		openShare("", "")
+		openShare("  ", "content://provider/file")
+		openShare("  https://example.com/a%20b  ", "")
+		openShare("https://example.com/a and more", "")
+		openShare("title", "http://example.org")
+		openShare("", "https://example.org")
+		openShare("https://", "")
+		off()
+		openShare("another", "")
+	})
+	want := []IncomingShare{
+		{Text: "  https://example.com/a%20b  ", URL: "https://example.com/a%20b"},
+		{Text: "https://example.com/a and more"},
+		{Text: "title", URL: "http://example.org"},
+		{URL: "https://example.org"},
+		{Text: "https://"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("shares = %+v, want %+v", got, want)
+	}
 }

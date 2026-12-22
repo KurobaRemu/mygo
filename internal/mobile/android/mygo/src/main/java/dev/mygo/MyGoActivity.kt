@@ -43,9 +43,10 @@ class MyGoActivity : ComponentActivity() {
         }
         onBackPressedDispatcher.addCallback(this, back)
         HostImpl.backCallback = back
-        HostImpl.updateBack()
+        // The windows an Activity takes over are shown once its decor is attached.
+        window.decorView.post { HostImpl.updateBack() }
         HostImpl.startGo(this, intent)
-        openIntent(intent)
+        openIntent(intent, openURL = savedInstanceState == null)
     }
 
     /**
@@ -71,10 +72,10 @@ class MyGoActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        openIntent(intent)
+        openIntent(intent, openURL = true)
     }
 
-    private fun openIntent(intent: Intent?) {
+    private fun openIntent(intent: Intent?, openURL: Boolean) {
         intent ?: return
         PluginHost.onIntent?.invoke(intent)
         // A notification tapped: once, as the Activity is made again with
@@ -83,8 +84,7 @@ class MyGoActivity : ComponentActivity() {
             intent.removeExtra("mygo.notification")
             Go.send(Event.notificationClicked(it))
         }
-        val data = intent.data ?: return
-        if (intent.action == Intent.ACTION_VIEW) Go.send(Event.openURLs(listOf(data.toString())))
+        if (openURL) HostImpl.openIntent(intent)
     }
 
     override fun onResume() {
@@ -126,16 +126,19 @@ class MyGoActivity : ComponentActivity() {
 
     override fun onLowMemory() {
         super.onLowMemory()
+        Text.trim()
         Go.send(Event.memoryWarning())
     }
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Running low, or next to be ended in the background.
+        // Running low (Android 13 and earlier), or in the background LRU list
+        // (Android 14+ stopped delivering TRIM_MEMORY_MODERATE and above,
+        // leaving TRIM_MEMORY_BACKGROUND as the background trim signal).
         @Suppress("DEPRECATION")
-        if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE) {
-            Go.send(Event.memoryWarning())
-        }
+        val low = level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND
+        if (low || level >= TRIM_MEMORY_UI_HIDDEN) Text.trim()
+        if (low) Go.send(Event.memoryWarning())
     }
 
     override fun onDestroy() {

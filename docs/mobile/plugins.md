@@ -10,6 +10,7 @@
 | `mygo.Share` | The system's share sheet of text, a link and files |
 | `mygo.Network` | Whether it is online, and whether that costs |
 | `mygo.Power.Battery` | The battery's level, and the low power mode |
+| `mygo.Power.KeepRunning` | Time to finish work the user started once the app leaves the screen: iOS's background task, Android's short foreground service |
 | `mygo.SetBarItems` | The buttons of a window's system navigation bar |
 | `Context.SafeArea` | What covers the window's edges, to draw in the `Overlay` |
 
@@ -25,7 +26,7 @@ if it imports it, with its usage descriptions and permissions added to the app:
 | `maps` | A map in native UI, with pins: MapKit, and osmdroid with OpenStreetMap's tiles, which needs no key |
 | `location` | Where the device is, and following it, through Core Location and LocationManager |
 | `imagepicker` | The system's picker of photos and videos, which needs no permission, and its camera screen |
-| `camera` | A live preview in native UI, and photos: AVCaptureSession and CameraX |
+| `camera` | A live preview in native UI, photos, and the QR codes it sees: AVCaptureSession and CameraX, with ZXing on Android. `ReadCodes` reads the QR codes in an image, with Vision (iOS, and macOS too) or ZXing |
 | `videoplayer` | Video in native UI: AVPlayer and MediaPlayer |
 | `biometrics` | Face ID, Touch ID, fingerprints, the passcode |
 | `sensors` | The accelerometer, the gyroscope and the magnetometer |
@@ -35,6 +36,7 @@ if it imports it, with its usage descriptions and permissions added to the app:
 | `preferences` | Small values kept between runs, on every platform |
 | `sqlite` | SQLite with full-text search, 64-bit, compiled into the app |
 | `background` | Go code that runs while the app isn't open, as the system finds the time: BGTaskScheduler and WorkManager |
+| `backgroundaudio` | Background playback and lock-screen media controls: AVAudioSession and MPNowPlayingInfoCenter on iOS, MediaSession and a media foreground service on Android |
 
 ## Writing a plugin
 

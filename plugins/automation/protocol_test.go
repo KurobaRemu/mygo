@@ -18,20 +18,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/internal/automationdiscovery"
 	"github.com/egoist/mygo/internal/platform"
 )
 
 // fakeDriver records what requests ask of the app.
 type fakeDriver struct {
-	access *platform.AccessTree
-	keys   map[uint64]any
-	acted  []platform.SurfaceEvent
-	sent   []platform.SurfaceEvent
-	menus  [][]string
-	png    []byte
-	evalFn func(string) (any, error)
-	waited time.Duration
+	access    *platform.AccessTree
+	keys      map[uint64]any
+	beforeAct func()
+	acted     []platform.SurfaceEvent
+	sent      []platform.SurfaceEvent
+	menus     [][]string
+	png       []byte
+	evalFn    func(string) (any, error)
+	waited    time.Duration
 }
+
+func (d *fakeDriver) instance() automationdiscovery.Identity { return automationdiscovery.Identity{} }
 
 func (d *fakeDriver) windows() ([]windowInfo, error) {
 	return []windowInfo{{ID: 1, Title: "Counter", Kind: "content", Bounds: rect{10, 20, 300, 200}, Focused: true, Visible: true}}, nil
@@ -44,7 +48,16 @@ func (d *fakeDriver) tree(window int) (int, *platform.AccessTree, map[uint64]any
 	return 1, d.access, d.keys, nil
 }
 
-func (d *fakeDriver) act(window int, ev platform.SurfaceEvent) error {
+func (d *fakeDriver) act(window int, ev platform.SurfaceEvent, key []byte) error {
+	if d.beforeAct != nil {
+		d.beforeAct()
+	}
+	if err := resolveAction(&ev, key, d.access, d.keys); err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(d.access.Nodes, func(n platform.AccessNode) bool { return n.ID == ev.ID }) {
+		return errorf(codeNoElement, "window %d shows no element %d", window, ev.ID)
+	}
 	d.acted = append(d.acted, ev)
 	return nil
 }
@@ -250,6 +263,43 @@ func TestActRequest(t *testing.T) {
 	}
 }
 
+// TestActKeysAnyEscape: a key names its element however the client's JSON
+// escapes it.
+func TestActKeysAnyEscape(t *testing.T) {
+	for _, c := range []struct {
+		key  any
+		json string
+	}{
+		{"R&D", `"R&D"`}, {"R&D", `"R\u0026D"`}, {"café", `"café"`}, {"café", `"caf\u00e9"`},
+		{uint64(1<<63 + 1), `9223372036854775809`},
+	} {
+		d := &fakeDriver{
+			access: &platform.AccessTree{Nodes: []platform.AccessNode{{ID: 7, Role: platform.RoleButton, Parent: -1}}},
+			keys:   map[uint64]any{7: c.key},
+		}
+		m := do(t, d, `{"id": 1, "method": "act", "params": {"key": `+c.json+`, "action": "press"}}`)
+		if m["error"] != nil || len(d.acted) != 1 || d.acted[0].ID != 7 {
+			t.Errorf("act on the key %s: error %v, acted %+v", c.json, m["error"], d.acted)
+		}
+	}
+}
+
+func TestActByKeyAfterRebuild(t *testing.T) {
+	tree, keys := testTree()
+	d := &fakeDriver{access: tree, keys: keys}
+	d.beforeAct = func() {
+		d.access = &platform.AccessTree{Nodes: []platform.AccessNode{{ID: 12, Role: platform.RoleButton}}}
+		d.keys = map[uint64]any{12: "add"}
+	}
+	m := do(t, d, `{"id": 1, "method": "act", "params": {"window": 1, "key": "add", "action": "press"}}`)
+	if m["error"] != nil {
+		t.Fatalf("act by key after rebuild: %v", m["error"])
+	}
+	if len(d.acted) != 1 || d.acted[0].ID != 12 || d.acted[0].Action != platform.AccessPress {
+		t.Fatalf("actions = %+v, want one press on node 12", d.acted)
+	}
+}
+
 func TestInputRequest(t *testing.T) {
 	d := &fakeDriver{}
 	m := do(t, d, `{"id": 1, "method": "input", "params": {"events": [
@@ -300,6 +350,8 @@ func TestInputRequest(t *testing.T) {
 		`[{"type": "key", "key": "Hyper+A"}]`,
 		`[{"type": "key", "key": "VolumeUp"}]`,
 		`[{"type": "click", "button": "fourth"}]`,
+		`[{"type": "click", "clicks": 100000}]`,
+		`[{"type": "click", "clicks": 9}]`,
 		`[{"type": "click", "mods": ["fn"]}]`,
 		`[{"type": "text"}]`,
 	} {
@@ -310,6 +362,13 @@ func TestInputRequest(t *testing.T) {
 		if len(d.sent) != n {
 			t.Errorf("%s: sent events before failing", events)
 		}
+	}
+	n := len(d.sent)
+	if m := do(t, d, `{"id": 1, "method": "input", "params": {"events": [{"type": "click", "clicks": 8}]}}`); m["error"] != nil {
+		t.Errorf("clicks 8: %v", m["error"])
+	}
+	if len(d.sent) != n+17 {
+		t.Errorf("clicks 8 sent %d events, want 17 (move plus 8 pairs)", len(d.sent)-n)
 	}
 }
 
@@ -435,8 +494,14 @@ func TestStaleSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.(*net.UnixListener).SetUnlinkOnClose(false)
-	l.Close()
+	// As an app that ended without closing it.
+	switch l := l.(type) {
+	case *net.UnixListener:
+		l.SetUnlinkOnClose(false)
+		l.Close()
+	case *unlinking:
+		l.UnixListener.Close()
+	}
 	if _, err := os.Lstat(path); err != nil {
 		t.Fatal("no socket left: ", err)
 	}

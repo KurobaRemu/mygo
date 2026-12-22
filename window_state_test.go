@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,9 +84,18 @@ func TestWindowState(t *testing.T) {
 
 	// The next launch gets it back.
 	relaunch()
-	_, fw = testWindow(t, WindowOptions{StateKey: "main", Width: 400, Height: 300, UseContentSize: true})
+	w, fw = testWindow(t, WindowOptions{StateKey: "main", Width: 400, Height: 300, UseContentSize: true, MinWidth: 320, MinHeight: 240})
 	if o := fw.Opts; o.X != 200 || o.Y != 150 || o.Width != 800 || o.Height != 600 || !o.Maximized || o.Center || o.UseContentSize {
 		t.Errorf("restored options = %+v", o)
+	}
+	// Its size is its frame's, its limits still its content's (#4271).
+	if o := fw.Opts; !o.ContentLimits || o.MinSize != (platform.Size{Width: 320, Height: 240}) {
+		t.Errorf("restored limits: of the content = %v, minimum = %+v", o.ContentLimits, o.MinSize)
+	}
+	w.Destroy()
+	_, fw = testWindow(t, WindowOptions{StateKey: "main", MinWidth: 320})
+	if fw.Opts.ContentLimits {
+		t.Error("a window without UseContentSize has its content limited")
 	}
 
 	// Off every display: centered, with its size as far as it fits.
@@ -598,6 +608,24 @@ func TestWindowExtras(t *testing.T) {
 	if !onMainValue(func() bool { return fw.Flashing && !fw.SkipsTaskbar && fw.OnAllWorkspaces && fw.AutoHidesMenu }) {
 		t.Error("window extras not applied")
 	}
+	w.SetAspectRatio(16.0 / 9.0)
+	if v := onMainValue(func() float64 { return fw.AspectRatio }); v != 16.0/9.0 {
+		t.Errorf("SetAspectRatio = %v, want %v", v, 16.0/9.0)
+	}
+	w.SetAspectRatio(0)
+	if v := onMainValue(func() float64 { return fw.AspectRatio }); v != 0 {
+		t.Errorf("SetAspectRatio(0) = %v, want 0", v)
+	}
+	for _, bad := range []float64{-1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("SetAspectRatio(%v) did not panic", bad)
+				}
+			}()
+			w.SetAspectRatio(bad)
+		}()
+	}
 	if err := w.SetIcon([]byte("not a png")); err == nil {
 		t.Error("SetIcon accepted a bad image")
 	}
@@ -617,5 +645,25 @@ func TestPrintToPDFOptions(t *testing.T) {
 	want = platform.PDFOptions{Landscape: true, PageWidth: 8.27, PageHeight: 11.69, Background: true}
 	if got := onMainValue(func() platform.PDFOptions { return fw.PDF }); got != want {
 		t.Errorf("options = %+v, want %+v", got, want)
+	}
+}
+
+// After the event loop has stopped, PrintToPDF fails with
+// errLoopStopped instead of waiting forever for a print that will
+// never start.
+func TestPrintToPDFAfterShutdown(t *testing.T) {
+	w, _ := testWindow(t, WindowOptions{})
+	loop.mu.Lock()
+	loop.closed = true
+	loop.mu.Unlock()
+	defer func() {
+		loop.mu.Lock()
+		loop.closed = false
+		loop.mu.Unlock()
+	}()
+	done := make(chan error, 1)
+	go func() { _, err := w.Page().PrintToPDF(PDFOptions{}); done <- err }()
+	if err := wait.For(t, "PrintToPDF to return", done); !errors.Is(err, errLoopStopped) {
+		t.Errorf("PrintToPDF after shutdown = %v, want %v", err, errLoopStopped)
 	}
 }

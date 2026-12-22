@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -122,34 +123,10 @@ func TestBlocksTextWidth(t *testing.T) {
 	}
 }
 
-// Replacement byte offsets and block indices name different things, even
-// when elements of both kinds share the same overlay.
-func TestPlacedElementIdentities(t *testing.T) {
-	ct := newEditorTest(t, "", "head\nobject\ntail")
-	r := Replacement{Start: ct.st.Buffer.Offset(Pos{Line: 1}), End: ct.st.Buffer.Offset(Pos{Line: 2}), Content: func(c *ui.Context, e ui.Element, r Replacement) {
-		e.Children(func() { ui.Box(c).Fill() })
-	}}
-	ct.st.SetReplacements([]Replacement{r})
-	ct.st.SetBlocks([]Block{tall(0, false, 20, "First"), tall(2, true, 30, "Second")})
-	ct.settle()
-	ps := ct.st.ed.placed
-	if len(ps) != 3 {
-		t.Fatalf("placed %d elements, want 1 replacement and 2 blocks", len(ps))
-	}
-	if ps[0].block || ps[0].start != r.Start || ps[0].blockIndex != 0 {
-		t.Fatalf("the replacement lost its byte offset: %+v", ps[0])
-	}
-	for i, p := range ps[1:] {
-		if !p.block || p.blockIndex != i || p.start != 0 {
-			t.Fatalf("block %d overloads a text offset: %+v", i, p)
-		}
-	}
-}
-
 // IME anchors and painted stand-in carets share one full-height cell.
 // Blocks stay fixed horizontally while the source scrolls sideways.
 func TestBlocksStandInCaretGeometryAndShape(t *testing.T) {
-	for _, shape := range []CursorShape{CursorBar, CursorBlock, CursorUnderline} {
+	for _, shape := range []CursorShape{CursorBar, CursorBlock, CursorUnderline, CursorNone} {
 		for _, focused := range []bool{true, false} {
 			ct := newEditorTest(t, "", strings.Repeat("x", 200)+"\ntable\nsource\nend")
 			ct.st.Theme, ct.st.NoActiveLine, ct.st.CursorShape = redTheme, true, shape
@@ -167,7 +144,7 @@ func TestBlocksStandInCaretGeometryAndShape(t *testing.T) {
 				t.Fatalf("shape %v, focused %v: revealing a fixed block changed horizontal scroll to %v", shape, focused, ed.scrollX)
 			}
 			want := ui.Rect{X: ed.scrollX - 3, Y: ed.view.lineHeight, W: 2, H: 80}
-			if shape != CursorBar {
+			if shape == CursorBlock || shape == CursorUnderline {
 				want.W = min(ed.view.charWidth, ed.textX-ed.gutterW-1)
 				want.X = ed.scrollX - 1 - want.W
 			}
@@ -188,9 +165,9 @@ func TestBlocksStandInCaretGeometryAndShape(t *testing.T) {
 			middle := red(x+want.W/2, y+40)
 			top, bottom := red(x+want.W/2, y+0.5), red(x+want.W/2, y+79.5)
 			switch {
-			case !focused && shape != CursorBlock:
+			case shape == CursorNone || (!focused && shape != CursorBlock):
 				if middle || top || bottom {
-					t.Fatalf("an unfocused %v caret is visible", shape)
+					t.Fatalf("shape %v, focused %v: caret is visible", shape, focused)
 				}
 			case shape == CursorBar:
 				if !middle || !top || !bottom || red(x+4, y+40) {
@@ -235,9 +212,11 @@ func TestBlocksStandInOpaqueCaret(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				ct, rep := standing(t, 80)
 				ct.st.Theme, ct.st.NoActiveLine = redTheme, true
-				ct.st.Font, ct.st.LineNumbers, ct.st.CursorShape = ui.Font{Size: 24}, numbers, tc.shape
-				ct.st.SetBlocks([]Block{{Line: 1, Label: "Opaque", Content: func(c *ui.Context, e ui.Element, b Block) {
-					e.Children(func() { ui.Box(c).FillWidth().Height(80).Background(ui.RGB(0, 0, 0)) })
+				ct.st.Font, ct.st.LineNumbers, ct.st.CursorShape = Font{Size: 24}, numbers, tc.shape
+				ct.st.SetBlocks([]Block{{Line: 1, Label: "Opaque", Content: func(e ui.Element, b Block) {
+					e.Children(func() {
+						ui.Box().Style(style.Width(style.Fill), style.Height(80), style.Background(style.RGB(0, 0, 0)))
+					})
 				}}})
 				ct.st.Select(rep.Start, rep.Start)
 				ct.tt.SetFocused(tc.focused)

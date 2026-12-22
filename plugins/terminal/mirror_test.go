@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"math/rand/v2"
@@ -9,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/plugins/terminal/internal/vt"
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 )
 
 // mirrored is a terminal and another showing its Mirror's frames.
@@ -660,6 +661,15 @@ func TestHistory(t *testing.T) {
 	src.Resize(20, 6)
 	src.Feed([]byte(lines(0, 10, "line ") + strings.Repeat("abcdefghij", 3) + "\r\n\x1b[1;31mred\x1b[0m\r\n> input\r\nstatus bar\x1b[1A\x1b[3G"))
 	h := src.History()
+	// An app connecting again can still be showing the old terminal.
+	src.ScrollToRow(2)
+	before := src.Viewport()
+	if !bytes.Equal(src.History(), h) {
+		t.Error("scrolling back changed the history")
+	}
+	if after := src.Viewport(); after != before {
+		t.Errorf("History moved the view from %+v to %+v", before, after)
+	}
 	dst, _ := New(Options{Conn: newPipe()})
 	defer dst.Close()
 	dst.Resize(20, 6)
@@ -692,6 +702,80 @@ func TestHistory(t *testing.T) {
 	}
 }
 
+// An export between an edit and the view's next frame must not take
+// that edit from the view, or show it before a synchronized update ends.
+func TestHistoryKeepsPendingOutput(t *testing.T) {
+	loadLib(t)
+	for _, held := range []bool{false, true} {
+		term, err := New(Options{Conn: newPipe(), NoBlink: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer term.Close()
+		tt := newTester(func() { View(term).Style(fill) }, 400, 200)
+		defer tt.Close()
+		term.Feed([]byte("\x1b[?25lold"))
+		tt.Frame()
+		before := clone(tt.Image())
+		if held {
+			term.Feed([]byte("\x1b[?2026h"))
+		}
+		term.Feed([]byte("\rnew"))
+		if h := term.History(); !bytes.Contains(h, []byte("new")) {
+			t.Fatalf("history missed the edit: %q", h)
+		}
+		if held {
+			tt.Frame()
+			if !bytes.Equal(tt.Image().Pix, before.Pix) {
+				t.Error("the export exposed a held update")
+			}
+			term.Feed([]byte("\x1b[?2026l"))
+		}
+		tt.Frame()
+		if bytes.Equal(tt.Image().Pix, before.Pix) {
+			t.Errorf("the view missed the edit after History (held %v)", held)
+		}
+	}
+}
+
+// A Mirror's frames, as History, leave the view what it shows: the rows
+// the terminal marked changed, and the viewport where the user scrolled.
+func TestMirrorKeepsView(t *testing.T) {
+	loadLib(t)
+	term, err := New(Options{Conn: newPipe(), NoBlink: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer term.Close()
+	m, err := term.NewMirror()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	tt := newTester(func() { View(term).Style(fill) }, 400, 200)
+	defer tt.Close()
+	term.Feed([]byte("\x1b[?25lold"))
+	m.Frame()
+	tt.Frame()
+	before := clone(tt.Image())
+	term.Feed([]byte("\rnew"))
+	if f, _ := m.Frame(); !bytes.Contains(f, []byte("new")) {
+		t.Fatalf("the frame missed the edit: %q", f)
+	}
+	tt.Frame()
+	if bytes.Equal(tt.Image().Pix, before.Pix) {
+		t.Error("the view missed the edit after a Mirror's frame")
+	}
+
+	term.Feed([]byte(strings.Repeat("\r\nmore", 40)))
+	term.ScrollToRow(3)
+	view := term.Viewport()
+	m.Frame()
+	if after := term.Viewport(); after != view {
+		t.Errorf("a Mirror's frame moved the view from %+v to %+v", view, after)
+	}
+}
+
 // The other terminal reports the mouse as the program asked the source
 // to: setting a mouse mode picks the events or the format, and resetting
 // one goes back to none or X10's whatever is set, so that the modes off
@@ -719,7 +803,7 @@ func TestMirrorMouse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tt := ui.NewTester(func(c *ui.Context) { View(c, dst).Fill().AutoFocus() }, 400, 200)
+		tt := newTester(func() { show(dst) }, 400, 200)
 		src.Feed([]byte(c.modes))
 		f, _ := m.Frame()
 		dst.Feed(f)
@@ -835,7 +919,7 @@ func TestMirrorImages(t *testing.T) {
 			t.Errorf("%s: the other terminal places %+v, want %+v", label, b, a)
 		}
 	}
-	src.Feed([]byte("\x1b[3;5H" + kittyImage(9, 16, 32, ui.RGB(255, 0, 0), ",C=1") + "after"))
+	src.Feed([]byte("\x1b[3;5H" + kittyImage(9, 16, 32, style.RGB(255, 0, 0), ",C=1") + "after"))
 	if f := frame(); !strings.Contains(f, "a=t") {
 		t.Fatalf("the image's pixels were not sent: %q", f)
 	}
@@ -895,7 +979,7 @@ func TestMirrorImagesStartOver(t *testing.T) {
 		term.term.Placements(func(vt.Placement) { n++ })
 		return n
 	}
-	src.Feed([]byte("\x1b[2;1H" + kittyImage(9, 16, 32, ui.RGB(255, 0, 0), ",C=1")))
+	src.Feed([]byte("\x1b[2;1H" + kittyImage(9, 16, 32, style.RGB(255, 0, 0), ",C=1")))
 	frame()
 	src.Feed([]byte("\x1b[10;1H" + strings.Repeat("\n", 20)))
 	frame()

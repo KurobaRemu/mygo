@@ -13,7 +13,10 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -27,17 +30,107 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.webkit.ScriptHandler
+import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.id) {
-    private val frame = FrameLayout(context)
+    private val scrollToContainer = c.scrollToContainer && c.parent != 0L
+    private val frame: FrameLayout = object : FrameLayout(context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        private val longPressMs = ViewConfiguration.getLongPressTimeout().toLong()
+        private var forwarding = false
+        private var rejected = false
+        private var downSent = false
+        private var downX = 0f
+        private var downY = 0f
+        private var downTime = 0L
+
+        private fun cancelHolder(e: MotionEvent) {
+            if (!downSent) return
+            downSent = false
+            val cancel = MotionEvent.obtain(e)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            holder?.forwardTouch(cancel, this)
+            cancel.recycle()
+        }
+
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            if (!scrollToContainer || holder == null) return super.dispatchTouchEvent(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    forwarding = false
+                    rejected = false
+                    downX = e.x
+                    downY = e.y
+                    downTime = e.eventTime
+                    downSent = true
+                    holder?.forwardTouch(e, this)
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    cancelHolder(e)
+                    forwarding = false
+                    rejected = true
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (forwarding) {
+                        holder?.forwardTouch(e, this)
+                        return true
+                    }
+                    if (!rejected && downSent) {
+                        if (e.eventTime - downTime > longPressMs) {
+                            cancelHolder(e)
+                            rejected = true
+                            return super.dispatchTouchEvent(e)
+                        }
+                        val adx = kotlin.math.abs(e.x - downX)
+                        val ady = kotlin.math.abs(e.y - downY)
+                        if (adx >= slop || ady >= slop) {
+                            if (adx > ady * 1.15f) {
+                                cancelHolder(e)
+                                rejected = true
+                                return super.dispatchTouchEvent(e)
+                            }
+                            forwarding = true
+                            val cancel = MotionEvent.obtain(e)
+                            cancel.action = MotionEvent.ACTION_CANCEL
+                            super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            holder?.forwardTouch(e, this)
+                            return true
+                        }
+                    }
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (forwarding && downSent) {
+                        downSent = false
+                        forwarding = false
+                        holder?.forwardTouch(e, this)
+                        return true
+                    }
+                    cancelHolder(e)
+                    return super.dispatchTouchEvent(e)
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    cancelHolder(e)
+                    forwarding = false
+                    rejected = false
+                    return super.dispatchTouchEvent(e)
+                }
+            }
+            return super.dispatchTouchEvent(e)
+        }
+    }
     override val view: View get() = frame
     val web = WebView(context)
     /** Whether the page slows down while it can't be seen: not with ThrottlingOff. */
@@ -65,12 +158,15 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
         defaultUA = s.userAgentString
         setUserAgent(c.userAgent)
         WebView.setWebContentsDebuggingEnabled(c.inspectable)
-        web.addJavascriptInterface(Bridge(this), "mygoAndroid")
+        addBridge()
         web.webViewClient = Client()
         web.webChromeClient = Chrome()
         setScripts(c.scripts, c.scriptFlags)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(web, Schemes.bodyScript, setOf("*"))
+        // Only the app's own pages post bodies to its schemes: other sites keep the browser's own fetch and
+        // XMLHttpRequest, which some, as Google's sign-in, refuse to run without.
+        val origins = Schemes.origins(schemes)
+        if (origins.isNotEmpty() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            WebViewCompat.addDocumentStartJavaScript(web, Schemes.bodyScript, origins)
         }
         // The web view's own background, which the bars around it take,
         // until the app gives one.
@@ -78,6 +174,17 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
             android.content.res.Configuration.UI_MODE_NIGHT_YES
         fill = if (dark) 0xFF121212.toInt() else android.graphics.Color.WHITE
         frame.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        if (scrollToContainer) {
+            web.isVerticalScrollBarEnabled = false
+            web.overScrollMode = View.OVER_SCROLL_NEVER
+            web.setOnGenericMotionListener { v, e ->
+                if (e.isFromSource(InputDevice.SOURCE_CLASS_POINTER) && e.actionMasked == MotionEvent.ACTION_SCROLL) {
+                    holder?.forwardScroll(e, v) == true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     /** Lays the page out inside the system's bars and above the keyboard. */
@@ -130,9 +237,9 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
     // has started the script answers 1 whatever the page made of then and mygoAndroid, so that a compile error,
     // after which Eval runs the code again as statements, is never reported for code that ran.
     fun callAsync(req: Long, body: String) {
-        val js = "(function(p,r){try{p.then(function(v){mygoAndroid.asyncResult(r,String(v),'')}," +
-            "function(e){mygoAndroid.asyncResult(r,'',String(e&&e.message||e))})}" +
-            "catch(e){try{mygoAndroid.asyncResult(r,'',String(e&&e.message||e))}catch(e){}}return 1})" +
+        val js = "(function(p,r){try{p.then(function(v){mygoAndroid.postMessage('\\u0000r'+r+'v'+String(v))}," +
+            "function(e){mygoAndroid.postMessage('\\u0000r'+r+'e'+String(e&&e.message||e))})}" +
+            "catch(e){try{mygoAndroid.postMessage('\\u0000r'+r+'e'+String(e&&e.message||e))}catch(e){}}return 1})" +
             "((async function(){\n$body\n})(),$req)"
         web.evaluateJavascript(js) { v ->
             if (v != "1") Go.send(Event.asyncResult(req, "", "SyntaxError: the script does not compile"))
@@ -164,27 +271,36 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
     }
 
     /** Whether url is one of the app's schemes, served at https://<scheme>.localhost. */
-    private fun appHost(url: Uri): Boolean {
-        val host = url.host ?: return false
-        if (url.scheme != "https" || !host.endsWith(".localhost")) return false
-        val rest = host.removeSuffix(".localhost")
-        return schemes.any { rest == it || rest.endsWith(".$it") }
+    private fun appHost(url: Uri): Boolean = Schemes.appHost(url.scheme, url.host, schemes)
+
+    /**
+     * window.mygoAndroid, in every page, as the other platforms give the runtime every page. A web message
+     * listener tells which frame and origin posted: only the main frame talks to Go, as only it does on Apple's
+     * platforms, and only the app's own pages put bodies aside. A web view without one gets a JavaScript
+     * interface, which tells neither.
+     */
+    private fun addBridge() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            web.addJavascriptInterface(Bridge(), "mygoAndroid")
+            return
+        }
+        WebViewCompat.addWebMessageListener(web, "mygoAndroid", setOf("*")) { _, m, origin, mainFrame, _ ->
+            if (m.type == WebMessageCompat.TYPE_STRING) posted(m.data ?: "", mainFrame, appHost(origin))
+        }
     }
 
-    private class Bridge(val w: WebWindow) {
+    private inner class Bridge {
         @JavascriptInterface
-        fun postMessage(text: String) = Go.send(Event.message(w.id, text))
+        fun postMessage(text: String) = posted(text, mainFrame = true, app = true)
+    }
 
-        // Only the callback of evaluateJavascript, which the page cannot call, says that a script does not
-        // compile: an error the page reports never starts with SyntaxError, which has Eval run the code again.
-        @JavascriptInterface
-        fun asyncResult(req: Long, result: String, error: String) {
-            Go.send(Event.asyncResult(req, result, if (error.startsWith("SyntaxError")) "Uncaught $error" else error))
+    private fun posted(text: String, mainFrame: Boolean, app: Boolean) {
+        when (val p = Posted.of(text, mainFrame, app)) {
+            is Posted.Message -> Go.send(Event.message(id, p.text))
+            is Posted.AsyncResult -> Go.send(Event.asyncResult(p.req, p.result, p.error))
+            is Posted.Body -> Schemes.putBody(p.id, p.base64)
+            null -> {}
         }
-
-        /** The body of a request to the app's schemes, which Android does not give shouldInterceptRequest. */
-        @JavascriptInterface
-        fun putBody(id: String, base64: String) = Schemes.putBody(id, base64)
     }
 
     private inner class Client : WebViewClient() {
@@ -355,6 +471,41 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
 }
 
 /**
+ * What a page posts to mygoAndroid: the runtime's messages, and after a NUL the host's own, an Eval's result
+ * ("\u0000r<req>v<value>" or "\u0000r<req>e<error>") and a request's body ("\u0000b<id>:<base64>"). [of] drops
+ * what the frame that posted may not say.
+ */
+internal sealed class Posted {
+    class Message(val text: String) : Posted()
+    class AsyncResult(val req: Long, val result: String, val error: String) : Posted()
+    class Body(val id: String, val base64: String) : Posted()
+
+    companion object {
+        /** Parses text, which a page's main frame or another frame posted, from one of the app's origins or not. */
+        fun of(text: String, mainFrame: Boolean, app: Boolean): Posted? {
+            if (!text.startsWith('\u0000')) return if (mainFrame) Message(text) else null
+            if (text.startsWith("\u0000r")) {
+                // Evaluated in the main frame, which alone answers.
+                if (!mainFrame) return null
+                val k = text.indexOfAny(charArrayOf('v', 'e'), 2)
+                val req = if (k < 0) null else text.substring(2, k).toLongOrNull()
+                if (req == null) return null
+                val v = text.substring(k + 1)
+                // Only the callback of evaluateJavascript, which the page cannot call, says that a script does not
+                // compile: an error the page reports never starts with SyntaxError, which has Eval run the code again.
+                return if (text[k] == 'v') AsyncResult(req, v, "")
+                else AsyncResult(req, "", if (v.startsWith("SyntaxError")) "Uncaught $v" else v)
+            }
+            if (text.startsWith("\u0000b") && app) {
+                val k = text.indexOf(':', 2)
+                if (k > 2) return Body(text.substring(2, k), text.substring(k + 1))
+            }
+            return null
+        }
+    }
+}
+
+/**
  * The app's schemes: Android's web view loads none of its own, so they
  * are served at https://<scheme>.localhost, whose requests go to Go
  * (shouldInterceptRequest, on a thread of the web view's), which answers
@@ -364,12 +515,27 @@ class WebWindow(context: Context, c: CreateWindowCall) : HostWindow(context, c.i
 object Schemes {
     private val next = AtomicLong()
     private val pending = java.util.concurrent.ConcurrentHashMap<Long, Pending>()
-    private val bodies = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
+    private val bodies = java.util.concurrent.ConcurrentHashMap<String, CompletableFuture<String>>()
     private const val BODY_HEADER = "X-MyGo-Body"
 
+    /** Whether scheme://host is a page of the app's schemes, served at https://<scheme>.localhost and its hosts. */
+    fun appHost(scheme: String?, host: String?, schemes: Set<String>): Boolean {
+        if (scheme != "https" || host == null || !host.endsWith(".localhost")) return false
+        val rest = host.removeSuffix(".localhost")
+        return schemes.any { rest == it || rest.endsWith(".$it") }
+    }
+
+    /** The origin rules of the app's pages, of the schemes that name hosts, as androidx.webkit takes them. */
+    fun origins(schemes: Set<String>): Set<String> =
+        schemes.filter { Regex("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*").matches(it) }
+            .flatMapTo(HashSet()) { listOf("https://$it.localhost", "https://*.$it.localhost") }
+
+    /** The body a page puts aside under id, which a web message listener can bring after the request it is for. */
+    fun bodyOf(id: String): CompletableFuture<String> = bodies.computeIfAbsent(id) { CompletableFuture() }
+
     fun putBody(id: String, base64: String) {
-        if (bodies.size > 64) bodies.clear() // bodies of requests that never came
-        bodies[id] = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
+        if (bodies.size > 64) bodies.values.removeIf { it.isDone } // bodies of requests that never came
+        bodyOf(id).complete(base64)
     }
 
     /**
@@ -387,7 +553,7 @@ object Schemes {
     let s = '';
     for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
-    window.mygoAndroid.putBody(id, btoa(s));
+    window.mygoAndroid.postMessage('\u0000b' + id + ':' + btoa(s));
     return id;
   };
   const fetch0 = window.fetch;
@@ -432,7 +598,13 @@ object Schemes {
         var body: ByteArray? = null
         for ((k, v) in r.requestHeaders) {
             if (k.equals(BODY_HEADER, true)) {
-                body = bodies.remove(v)
+                body = try {
+                    android.util.Base64.decode(bodyOf(v).get(60, TimeUnit.SECONDS), android.util.Base64.NO_WRAP)
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    bodies.remove(v)
+                }
                 continue
             }
             header.add(k)

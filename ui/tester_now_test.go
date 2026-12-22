@@ -1,38 +1,47 @@
 package ui
 
 import (
-	"bytes"
 	"testing"
 	"time"
 )
 
-// TestTesterStartsAt starts two Testers' clocks at the same time: a
-// drawing that reads the time draws the same pixels in both, byte for byte.
-func TestTesterStartsAt(t *testing.T) {
-	start := time.Date(2026, 1, 2, 3, 4, 5, 6_000_000, time.UTC)
-	var drawn []time.Time
-	view := func(c *context) {
-		coreBox(c).Size(60, 12).Draw(func(p *Painter, r Rect) {
-			drawn = append(drawn, p.Now())
-			p.Fill(Rect{r.X + float32(p.Now().UnixMilli()%50), r.Y, 8, r.H}, RGB(0, 0, 0), 0)
+// tt.Now is the clock the view reads: Context.Now in a handler, in a
+// Watch a store write woke, and in what After runs, at every step.
+func TestTesterNowIsTheViewsClock(t *testing.T) {
+	st := NewSignal(0)
+	var clicked, watched, after time.Time
+	var c *Context
+	tt := NewTester(func() {
+		c = Current()
+		Watch(func() int { return st.Get() }, func(int, int) { watched = c.Now() })
+		Button("Go").OnClick(func() {
+			clicked = c.Now()
+			c.After(time.Second, func() { after = c.Now() })
 		})
+	}, 200, 100)
+	if !tt.Now().Equal(time.Unix(1_000_000, 0).Add(refresh)) {
+		t.Errorf("tt.Now() %v after the first frame", tt.Now())
 	}
-	shot := func() []byte {
-		tt := coreNewTesterWith(view, 100, 20, TesterOptions{Now: start})
-		if !tt.Now().Equal(start) {
-			t.Fatalf("the clock starts at %v", tt.Now())
-		}
-		tt.Advance(1234 * time.Millisecond)
-		if !tt.Now().Equal(start.Add(1234 * time.Millisecond)) {
-			t.Fatalf("after Advance: %v", tt.Now())
-		}
-		return tt.Image().Pix
+	if !c.Now().Equal(tt.Now()) || !watched.Equal(time.Unix(1_000_000, 0)) {
+		t.Errorf("first apply at %v, c.Now() %v, tt.Now() %v", watched, c.Now(), tt.Now())
 	}
-	a, b := shot(), shot()
-	if !bytes.Equal(a, b) {
-		t.Error("two runs from the same time draw differently")
+	start := tt.Now()
+	if err := tt.Click("Go"); err != nil {
+		t.Fatal(err)
 	}
-	if len(drawn) == 0 || !drawn[0].Equal(start) {
-		t.Errorf("the drawing reads %v", drawn)
+	if clicked.Before(start) || clicked.After(tt.Now()) {
+		t.Errorf("clicked at %v, between %v and %v", clicked, start, tt.Now())
+	}
+	tt.Advance(2 * time.Second)
+	if want := clicked.Add(time.Second); !after.Equal(want) {
+		t.Errorf("After ran at %v, want %v", after, want)
+	}
+	st.Set(1)
+	if !watched.Equal(tt.Now()) {
+		t.Errorf("a store write woke the Watch at %v, tt.Now() %v", watched, tt.Now())
+	}
+	tt2 := NewTesterWith(func() {}, 10, 10, TesterOptions{Now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)})
+	if got := tt2.Now(); !got.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(refresh)) {
+		t.Errorf("TesterOptions.Now: tt.Now() %v", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -17,19 +18,18 @@ import (
 // grid's day chosen without painting it.
 func TestAccessRoleDescriptionPopupSelected(t *testing.T) {
 	var frames atomic.Int32
-	view := func(c *ui.Context) {
-		frames.Add(1)
-		ui.Column(c).Fill().Padding(20).Gap(10).Children(func() {
-			ui.Column(c).Role(ui.RoleGroup).Label("Highlights").RoleDescription("carousel")
-			ui.Button(c, "Fruit").HasPopup(ui.PopupListBox)
-			ui.Column(c).Role(ui.RoleTable).Label("November").Children(func() {
-				ui.Row(c).Role(ui.RoleRow).Gap(8).Children(func() {
-					ui.Text(c, "Day").Role(ui.RoleColumnHeader).Sort(ui.SortDescending)
-					ui.Text(c, "Note").Role(ui.RoleColumnHeader)
+	view := func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(20), style.Gap(10)).Draw(countFrames(&frames)).Children(func() {
+			ui.Column().Role(ui.RoleGroup).Label("Highlights").RoleDescription("carousel")
+			ui.Button("Fruit").HasPopup(ui.PopupListBox)
+			ui.Column().Role(ui.RoleTable).Label("November").Children(func() {
+				ui.Row().Role(ui.RoleRow).Style(style.Gap(8)).Children(func() {
+					ui.Text("Day").Role(ui.RoleColumnHeader).Sort(ui.SortDescending)
+					ui.Text("Note").Role(ui.RoleColumnHeader)
 				})
-				ui.Row(c).Role(ui.RoleRow).Gap(8).Children(func() {
-					ui.Text(c, "1").Role(ui.RoleCell).Checked(false)
-					ui.Text(c, "2").Role(ui.RoleCell).Checked(true)
+				ui.Row().Role(ui.RoleRow).Style(style.Gap(8)).Children(func() {
+					chosenCell(ui.Text("1").Role(ui.RoleCell), false)
+					chosenCell(ui.Text("2").Role(ui.RoleCell), true)
 				})
 			})
 		})

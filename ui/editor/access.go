@@ -2,21 +2,22 @@ package editor
 
 import (
 	"sort"
+	"unicode/utf8"
 
-	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/ui"
 )
 
 // What assistive technology reads of an editor besides its text
-// (accessibility): where its lines in view are, by which it finds a range
-// of the text (AccessNode.LineBoxes), and for a side of a diff, a node
-// for each line in view (accessLines), added, deleted or unchanged, with
-// its number. Both are of the lines the last frame painted, so their cost
+// (accessText): where its lines in view are, by which it finds a range
+// of the text (AccessText.Lines), and for a side of a diff, a child for
+// each line in view (accessLines), added, deleted or unchanged, with its
+// number. Both are of the lines the last frame painted, so their cost
 // is that of the view, whatever the size of the text.
 
 // accessView returns the part of the content the last frame showed, and
 // false when it did not paint the editor as built, as one out of view.
 func (ed *editor) accessView() (y0, y1 float64, ok bool) {
-	if ed.r.W <= 0 || ed.r.H <= 0 || ed.paintedBuild != ed.builds {
+	if ed.r.W <= 0 || ed.r.H <= 0 {
 		return 0, 0, false
 	}
 	if ed.o.fitContent {
@@ -26,33 +27,29 @@ func (ed *editor) accessView() (y0, y1 float64, ok bool) {
 }
 
 // accessBox returns where a part of the content from top, height high,
-// shows in the window, across the text right of the gutter, and false
-// when it is out of the view, y0 to y1.
-func (ed *editor) accessBox(top, height, y0, y1 float64) (platform.RectF, bool) {
+// shows in the editor's box, across the text right of the gutter, and
+// false when it is out of the view, y0 to y1.
+func (ed *editor) accessBox(top, height, y0, y1 float64) (ui.Rect, bool) {
 	if height <= 0 || top+height <= y0 || top >= y1 {
-		return platform.RectF{}, false
+		return ui.Rect{}, false
 	}
-	return platform.RectF{
-		X: float64(ed.r.X + ed.gutterW), Y: float64(ed.r.Y) + top - ed.scrollY,
-		W: float64(max(ed.r.W-ed.gutterW, 0)), H: height,
-	}, true
+	return ui.Rect{X: ed.gutterW, Y: float32(top - ed.scrollY), W: max(ed.r.W-ed.gutterW, 0), H: float32(height)}, true
 }
 
 // lineBoxes returns the boxes of the lines in view from first to last,
-// numbered from first, as the lines of a Value starting at first: a new
-// slice, which the tree keeps. A run of lines collapsed has one box: the
-// separator of a diff standing for it, or the line a fold hides it under,
-// so that a range in it shows where it is folded rather than as the
-// whole editor.
-func (ed *editor) lineBoxes(first, last int) []platform.AccessLineBox {
+// numbered from first, as the lines of a Value starting at first. A run of
+// lines collapsed has one box: the separator of a diff standing for it,
+// or the line a fold hides it under, so that a range in it shows where
+// it is folded rather than as the whole editor.
+func (ed *editor) lineBoxes(first, last int) []ui.AccessTextLine {
 	y0, y1, ok := ed.accessView()
 	if !ok {
 		return nil
 	}
 	h := &ed.view.heights
-	var out []platform.AccessLineBox
+	var out []ui.AccessTextLine
 	// add adds the box of lines from to to, those of Value alone.
-	add := func(from, to int, b platform.RectF) {
+	add := func(from, to int, b ui.Rect) {
 		from, to = max(from, first), min(to, last)
 		if from > to {
 			return
@@ -60,7 +57,7 @@ func (ed *editor) lineBoxes(first, last int) []platform.AccessLineBox {
 		if k := len(out) - 1; k >= 0 && out[k].Line+max(out[k].Count, 1) > from-first {
 			return // already in a box
 		}
-		bx := platform.AccessLineBox{Line: from - first, Bounds: b}
+		bx := ui.AccessTextLine{Line: from - first, Bounds: b}
 		if to > from {
 			bx.Count = to - from + 1
 		}
@@ -79,7 +76,7 @@ func (ed *editor) lineBoxes(first, last int) []platform.AccessLineBox {
 		}
 	}
 	var folded *lineSpan // lines hidden with no separator yet
-	var prev platform.RectF
+	var prev ui.Rect
 	for line := ed.shown[0]; line <= min(ed.shown[1], h.n-1); {
 		g := h.geometry(line)
 		if g.hidden {
@@ -95,7 +92,7 @@ func (ed *editor) lineBoxes(first, last int) []platform.AccessLineBox {
 			add(folded.from, folded.to, prev)
 		}
 		folded = nil
-		prev = platform.RectF{}
+		prev = ui.Rect{}
 		if box, ok := ed.accessBox(g.rows, g.below-g.rows, y0, y1); ok {
 			add(line, line, box)
 			prev = box
@@ -106,13 +103,13 @@ func (ed *editor) lineBoxes(first, last int) []platform.AccessLineBox {
 	return out
 }
 
-// accessLines adds a node inside the text field of a side of a diff for
+// accessLines adds a child inside the text field of a side of a diff for
 // each line in view, in the order they show: an insertion for a line
 // added, a deletion for one deleted, as the old side's changed lines and
 // the deleted lines a unified view shows between the new text's, and a
 // text for one unchanged, named by its text and described by its number,
 // so that screen readers read every line of the diff as what it is.
-func (ed *editor) accessLines(parent *platform.AccessNode, add func(platform.AccessNode)) {
+func (ed *editor) accessLines(add func(ui.AccessChild)) {
 	s, ok := ed.o.decor.(*diffSide)
 	if !ok {
 		return
@@ -128,7 +125,7 @@ func (ed *editor) accessLines(parent *platform.AccessNode, add func(platform.Acc
 		for i := range blks {
 			b := &blks[i]
 			if b.kind == blockDeleted && b.hunk < len(d.deletedTops) {
-				ed.accessDeleted(s, b, top, y0, y1, parent.ID, add)
+				ed.accessDeleted(s, b, top, y0, y1, add)
 			}
 			top += float64(b.height)
 		}
@@ -160,15 +157,15 @@ func (ed *editor) accessLines(parent *platform.AccessNode, add func(platform.Acc
 		blocks(above, g.top)
 		if own && !g.hidden {
 			if box, ok := ed.accessBox(g.rows, g.below-g.rows, y0, y1); ok {
-				role := platform.RoleText
+				role := ui.RoleText
 				if s.hunkOf(line) >= 0 {
-					role = platform.RoleInsertion
+					role = ui.RoleInsertion
 					if s.old {
-						role = platform.RoleDeletion
+						role = ui.RoleDeletion
 					}
 				}
-				add(platform.AccessNode{
-					ID: lineNodeID(parent.ID, false, line), Role: role, Bounds: box,
+				add(ui.AccessChild{
+					Key: lineKey(false, line), Role: role, Bounds: box,
 					Label: ed.view.text.Line(line), Description: tx.Line(s.number(line)),
 				})
 			}
@@ -183,7 +180,7 @@ func (ed *editor) accessLines(parent *platform.AccessNode, add func(platform.Acc
 // the same number: those from the
 // first whose top is in view, found by halves, as a run as long as a file
 // deleted is not walked from its first line.
-func (ed *editor) accessDeleted(s *diffSide, b *block, top, y0, y1 float64, parent uint64, add func(platform.AccessNode)) {
+func (ed *editor) accessDeleted(s *diffSide, b *block, top, y0, y1 float64, add func(ui.AccessChild)) {
 	d := s.d
 	tops := d.deletedTops[b.hunk]
 	if len(tops) < b.to-b.from {
@@ -200,26 +197,41 @@ func (ed *editor) accessDeleted(s *diffSide, b *block, top, y0, y1 float64, pare
 		if pt := d.partial; pt != nil {
 			n = pt.fileLine(true, line) + 1
 		}
-		add(platform.AccessNode{
-			ID: lineNodeID(parent, true, line), Role: platform.RoleDeletion, Bounds: box,
+		add(ui.AccessChild{
+			Key: lineKey(true, line), Role: ui.RoleDeletion, Bounds: box,
 			Label: d.oldView.text.Line(line), Description: ed.texts.OldLine(n),
 		})
 	}
 }
 
-// lineNodeID returns the ID of the node of a line of the text field
-// parent, or of a deleted line it shows of the other text: a mix of
-// them, as no element's (splitmix64's finalizer), the same from frame to
-// frame.
-func lineNodeID(parent uint64, deleted bool, line int) uint64 {
-	x := parent ^ uint64(line+1)*0x9e3779b97f4a7c15
+// lineKey returns the key of the child of a line of the text field
+// (AccessChild.Key), or of a deleted line it shows of the other text.
+func lineKey(deleted bool, line int) uint64 {
+	k := uint64(line) << 1
 	if deleted {
-		x ^= 0xd6e8feb86659fd93
+		k |= 1
 	}
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	x ^= x >> 31
-	return max(x, 1)
+	return k
+}
+
+// accessText describes the text of the editor to assistive technology,
+// while it reads the window: its text, the newest selection in runes, and
+// where its lines in view are.
+func (ed *editor) accessText(t *ui.AccessText) {
+	r := &ed.view.text
+	if r.Len() > 4<<20 {
+		// Assistive technology gets the lines in view of a very large text.
+		last := min(r.LineCount()-1, ed.anchorLine+200)
+		t.Value = ed.slice(r.LineStart(ed.anchorLine), r.LineEnd(last))
+		t.Lines = ed.lineBoxes(ed.anchorLine, last)
+		return
+	}
+	t.Value = r.String()
+	t.Lines = ed.lineBoxes(0, r.LineCount()-1)
+	p := ed.primary()
+	t.SelStart = utf8.RuneCountInString(t.Value[:min(p.start(), len(t.Value))])
+	t.SelEnd = t.SelStart + utf8.RuneCountInString(t.Value[min(p.start(), len(t.Value)):min(p.end(), len(t.Value))])
+	if t.Placeholder == "" {
+		t.Placeholder = ed.o.placeholder
+	}
 }

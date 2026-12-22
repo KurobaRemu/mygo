@@ -1,13 +1,15 @@
 package richtext
 
 import (
-	"github.com/egoist/mygo/ui"
 	"iter"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/internal/rope"
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 )
 
 // Text is text whose runs have attributes of their own, in
@@ -27,6 +29,10 @@ import (
 type Text struct {
 	text  *rope.Node
 	paras *seq[richPara]
+	// blocks counts the paragraphs that are blocks: an attachment alone
+	// in a paragraph, with an element to build. An editor of a text
+	// without any pays no walk of it to find them.
+	blocks int
 }
 
 // Attributes are the attributes of a run of an Text. What
@@ -44,7 +50,7 @@ type Attributes struct {
 	Underline     bool
 	Strikethrough bool
 	// Color colors the text, Background highlights it.
-	Color, Background ui.Color
+	Color, Background style.Color
 	// Code shows inline code, in the editor's monospaced font. Typing at
 	// its edges does not continue it.
 	Code bool
@@ -92,6 +98,23 @@ type Attachment struct {
 	// Draw draws the attachment in r, instead of Image, as an app's chip
 	// for a mention or a file.
 	Draw func(p *ui.Painter, r ui.Rect)
+	// Element makes what the attachment shows, as a block of its own:
+	// the paragraph the attachment is alone in shows the element instead
+	// of a line of text, as wide as the text is and as high as the
+	// element is, as a card or a chart of the app's. The editor makes it
+	// once as the paragraph comes into view, width the text's width then,
+	// and keeps it while the paragraph shows; the text below it moves as
+	// it is high.
+	//
+	// An attachment that is not alone in its paragraph is shown as an
+	// image or a drawing is, and its element is not made.
+	Element func(width float32) ui.Element
+	// KeepBuilt makes the element whether the paragraph is in view or
+	// not, and keeps it: an element that keeps state, as a video playing
+	// or a form half filled, keeps it while the text is scrolled away,
+	// and its height, and the text comes back to it as it was. The
+	// editor makes the elements of the paragraphs in view anyway.
+	KeepBuilt bool
 	// Data is the app's.
 	Data any
 }
@@ -100,7 +123,7 @@ type Attachment struct {
 func (a *Attachment) size() (w, h float32) {
 	w, h = a.Width, a.Height
 	if a.Image != nil && (w <= 0 || h <= 0) {
-		iw, ih := ui.ImageSize(a.Image)
+		iw, ih := imageSize(a.Image)
 		switch {
 		case w <= 0 && h <= 0:
 			w, h = iw, ih
@@ -113,8 +136,27 @@ func (a *Attachment) size() (w, h float32) {
 	return max(w, 1), max(h, 1)
 }
 
+// imageSize returns the size of an image in DIPs.
+func imageSize(src ui.ImageSource) (float32, float32) {
+	switch x := src.(type) {
+	case *ui.Bitmap:
+		w, h := x.Size()
+		return float32(w), float32(h)
+	case *ui.SVG:
+		return x.Size()
+	}
+	return 0, 0
+}
+
 // ObjectReplacement is the character an Attachment takes in a text.
 const ObjectReplacement = '￼'
+
+// LineSeparator is the rune of a line break within a paragraph, as
+// Shift+Enter makes in a word processor and Markdown's hard line break:
+// one Paragraph holds the lines around it, and layout breaks the line
+// there. PlainText and the clipboard write it as "\n", HTML as <br>, RTF
+// as \line, and Markdown as a line break.
+const LineSeparator = '\u2028'
 
 // ListKind is what a paragraph is an item of.
 type ListKind uint8
@@ -141,8 +183,33 @@ func (s ParagraphStyle) normalized() ParagraphStyle {
 	if s.List != Tasks {
 		s.Checked = false
 	}
+	if s.Align > AlignEnd {
+		s.Align = AlignStart
+	}
+	if s.Row > BodyRow {
+		s.Row = NoRow
+	}
+	if s.Row != NoRow {
+		// A row is a row, nothing else: a heading's or an item's style
+		// goes, as a cell can't be one.
+		s.Heading, s.List, s.Checked, s.CodeBlock = 0, NoList, false, false
+	} else {
+		s.Columns = ""
+	}
+	if !s.CodeBlock {
+		s.CodeInfo = ""
+	}
 	return s
 }
+
+// Alignment is how a paragraph's lines align.
+type Alignment uint8
+
+const (
+	AlignStart Alignment = iota
+	AlignCenter
+	AlignEnd
+)
 
 // ParagraphStyle is the style of a paragraph of an Text: what it
 // is (a heading, an item of a list, a quote, a block of code) and how its
@@ -158,8 +225,9 @@ type ParagraphStyle struct {
 	// Indent is how many levels the paragraph is indented: the level of a
 	// list's item, from 0.
 	Indent int `json:"indent,omitempty"`
-	// Align aligns its lines: Start (the default), Center or End.
-	Align ui.Align `json:"align,omitempty"`
+	// Align aligns its lines: AlignStart (the default), AlignCenter or
+	// AlignEnd.
+	Align Alignment `json:"align,omitempty"`
 	// Quote and CodeBlock show the paragraph as a quotation, or as code in
 	// the monospaced font, its spaces kept.
 	Quote bool `json:"quote,omitempty"`
@@ -168,6 +236,21 @@ type ParagraphStyle struct {
 	// independent of Indent, which remains the nesting level of a list item.
 	QuoteDepth int  `json:"quoteDepth,omitempty"`
 	CodeBlock  bool `json:"codeBlock,omitempty"`
+	// CodeInfo is a block of code's info string, its language first: go
+	// in Markdown's ```go, which Markdown writes after the opening fence
+	// and HTML as the class language-go of its code. Paragraphs of code
+	// next to each other with the same CodeInfo are one block.
+	CodeInfo string `json:"codeInfo,omitempty"`
+	// Row makes the paragraph a row of a table, its cells apart by tabs
+	// (U+0009), a cell's lines by line separators (U+2028): a HeaderRow
+	// starts a table, and the BodyRows right after it are its rows, as
+	// paragraphs of code next to each other are one block. The header's
+	// text shows bold without being bold.
+	Row TableRow `json:"row,omitempty"`
+	// Columns aligns a row's table's columns, a letter each, as a
+	// Markdown table's delimiter row: 'l', 'c', 'r', or '-' for none. Its
+	// length is how many columns the table has. Every row holds it.
+	Columns string `json:"columns,omitempty"`
 	// ID is the app's name for the paragraph, the key of what it keeps
 	// about it, which the editor does not show. It stays with the
 	// paragraph's text as it is edited (see Text.Replace): a paragraph
@@ -209,7 +292,10 @@ type richPara struct {
 	id    uint64
 	style ParagraphStyle
 	n     int // runes, without the end
-	runs  *seq[attrRun]
+	// runs are in a sequence weighed by their runes, so that an edit in a
+	// paragraph of many runs, or finding the run of a rune, costs the path
+	// to it rather than all of them.
+	runs *seq[attrRun]
 }
 
 type attrRun struct {
@@ -217,7 +303,7 @@ type attrRun struct {
 	a Attributes
 }
 
-// weight returns the rune count of r for weighted sequence lookups.
+// weight is the run's runes, by which a paragraph's runs are found.
 func (r *attrRun) weight() int { return r.n }
 
 // paraIDs numbers the paragraphs of every text, so that a paragraph keeps
@@ -256,34 +342,64 @@ func TextOf(paragraphs ...Paragraph) Text {
 	if len(paragraphs) == 0 {
 		return Text{}
 	}
-	var lines []string
-	var paras []richPara
-	for _, p := range paragraphs {
-		var line strings.Builder
-		var runs []attrRun
+	// Build the rope's input once. A run's newlines are already
+	// in its text, but also need entries in the paragraph sequence.
+	n, size := len(paragraphs), len(paragraphs)-1
+	for i := range paragraphs {
+		for j := range paragraphs[i].Runs {
+			s := paragraphs[i].Runs[j].Text
+			size += len(s)
+			n += strings.Count(s, "\n")
+		}
+	}
+	var content strings.Builder
+	// A single run is already contiguous. The rope copies its leaves.
+	single := len(paragraphs) == 1 && len(paragraphs[0].Runs) == 1
+	if !single {
+		content.Grow(size)
+	}
+	paras := make([]richPara, 0, n)
+	// Reuse the scratch space for merging adjacent styles. Each paragraph
+	// owns just its finished runs, independent of the next paragraph.
+	var runs []attrRun
+	finish := func(style ParagraphStyle, last Attributes) {
+		runs = appendRun(runs, attrRun{1, last.extending()})
+		owned := runs
+		if n > 1 {
+			owned = slices.Clone(runs)
+		}
+		paras = append(paras, newPara(style, owned))
+		runs = runs[:0]
+	}
+	for i, p := range paragraphs {
+		if i != 0 {
+			content.WriteByte('\n')
+		}
 		var last Attributes
 		for _, r := range p.Runs {
 			last = r.Attributes
+			if !single {
+				content.WriteString(r.Text)
+			}
 			rest := r.Text
 			for {
 				part, after, more := strings.Cut(rest, "\n")
-				line.WriteString(part)
 				runs = appendRuns(runs, part, r.Attributes)
 				if !more {
 					break
 				}
-				lines = append(lines, line.String())
-				paras = append(paras, newPara(p.Style, appendRun(runs, attrRun{1, r.Attributes.extending()})))
-				line.Reset()
-				runs = nil
+				finish(p.Style, r.Attributes)
 				rest = after
 				p.Style.ID = ""
 			}
 		}
-		lines = append(lines, line.String())
-		paras = append(paras, newPara(p.Style, appendRun(runs, attrRun{1, last.extending()})))
+		finish(p.Style, last)
 	}
-	return Text{text: rope.Build(strings.Join(lines, "\n")), paras: seqBuild(paras)}
+	body := content.String()
+	if single {
+		body = paragraphs[0].Runs[0].Text
+	}
+	return Text{text: rope.Build(body), paras: seqBuild(paras), blocks: countBlocks(paras)}
 }
 
 // appendRuns appends the runs of s with attributes a: an object
@@ -321,9 +437,36 @@ func appendRun(runs []attrRun, r attrRun) []attrRun {
 	return append(runs, r)
 }
 
-// splitRunsAt splits s at rune offset off into runs before off and runs
-// from off onward. When off falls inside a run, that run is split into two
-// new leaves so earlier versions sharing the original leaf stay unchanged.
+// eachRun returns the runs of s, in order.
+func eachRun(s *seq[attrRun]) iter.Seq[*attrRun] {
+	return func(yield func(*attrRun) bool) {
+		if s != nil && s.left == nil {
+			// One leaf, as most paragraphs' runs are: its items alone.
+			for i := range s.items {
+				if !yield(&s.items[i]) {
+					return
+				}
+			}
+			return
+		}
+		seqEach(s, 0, func(_ int, r *attrRun) bool { return yield(r) })
+	}
+}
+
+// appendRunsOf appends the runs of s to dst.
+func appendRunsOf(dst []attrRun, s *seq[attrRun]) []attrRun {
+	if s == nil {
+		return dst
+	}
+	if s.left == nil {
+		return append(dst, s.items...)
+	}
+	return appendRunsOf(appendRunsOf(dst, s.left), s.right)
+}
+
+// splitRunsAt splits s at rune off into the runs before it and those from
+// it. A run off falls in is split into two new leaves, so that the texts
+// sharing the leaf it was in keep it.
 func splitRunsAt(s *seq[attrRun], off int) (left, right *seq[attrRun]) {
 	if off <= 0 {
 		return nil, s
@@ -335,14 +478,14 @@ func splitRunsAt(s *seq[attrRun], off int) (left, right *seq[attrRun]) {
 	left, rest := seqSplit(s, i)
 	if n := off - at; n > 0 {
 		_, next := seqSplit(rest, 1)
-		return seqJoin(left, seqLeaf([]attrRun{{n, r.a}})),
-			seqJoin(seqLeaf([]attrRun{{r.n - n, r.a}}), next)
+		return seqJoin(left, seqLeaf([]attrRun{{n, r.a}})), seqJoin(seqLeaf([]attrRun{{r.n - n, r.a}}), next)
 	}
 	return left, rest
 }
 
-// joinRuns concatenates a and b, coalescing the boundary runs when they
-// share the same attributes without an attachment.
+// joinRuns returns the runs of a then b, the runs where they meet one
+// when they have the same attributes and no attachment, as appendRun
+// joins them.
 func joinRuns(a, b *seq[attrRun]) *seq[attrRun] {
 	if a == nil {
 		return b
@@ -356,8 +499,7 @@ func joinRuns(a, b *seq[attrRun]) *seq[attrRun] {
 	}
 	head, _ := seqSplit(a, seqLen(a)-1)
 	_, tail := seqSplit(b, 1)
-	joined := seqLeaf([]attrRun{{last.n + first.n, last.a}})
-	return seqJoin(seqJoin(head, joined), tail)
+	return seqJoin(seqJoin(head, seqLeaf([]attrRun{{last.n + first.n, last.a}})), tail)
 }
 
 // sliceRuns returns the runs of s from rune from up to rune to.
@@ -371,8 +513,8 @@ func sliceRuns(s *seq[attrRun], from, to int) *seq[attrRun] {
 	return mid
 }
 
-// runsEqual reports whether a and b hold the same runs, skipping shared
-// subtrees by pointer equality.
+// runsEqual reports whether a and b hold the same runs, passing over the
+// parts they share.
 func runsEqual(a, b *seq[attrRun]) bool {
 	if a == b {
 		return true
@@ -384,6 +526,8 @@ func runsEqual(a, b *seq[attrRun]) bool {
 	return seqSharedPrefix(a, b, n, func(x, y *attrRun) bool { return *x == *y }) == n
 }
 
+// runFirst and runLast return the first and the last run of s, which has
+// some.
 func runFirst(s *seq[attrRun]) attrRun {
 	for s.left != nil {
 		s = s.left
@@ -442,7 +586,7 @@ func (t Text) paraStart(p int) int {
 	if p <= 0 {
 		return 0
 	}
-	return rope.Prefix(t.text, rope.LineStart(t.text, p)).Runes
+	return rope.LineStartRunes(t.text, p)
 }
 
 // ParagraphRange returns where the paragraph holding rune i starts and
@@ -485,15 +629,21 @@ func (t Text) Paragraphs() iter.Seq2[int, Paragraph] {
 		// carries the byte it starts at on, rather than finding each line
 		// in the tree, which reads its chunk from the start every time.
 		lineAt := 0
+		// scratch holds the runs of a paragraph as its runs are read.
+		var scratch []attrRun
 		seqEach(t.seq(), 0, func(_ int, p *richPara) bool {
 			lineEnd := rope.ByteAfterRunes(t.text, lineAt, p.n)
 			line := tx.Slice(lineAt, lineEnd)
 			lineAt = lineEnd + 1
 			par := Paragraph{Style: p.style}
+			if p.n > 0 {
+				par.Runs = make([]Run, 0, seqLen(p.runs))
+			}
 			off := 0
-			seqEach(p.runs, 0, func(_ int, r *attrRun) bool {
+			scratch = appendRunsOf(scratch[:0], p.runs)
+			for _, r := range scratch {
 				if off >= len(line) {
-					return false
+					break
 				}
 				end := off
 				for k := 0; k < r.n && end < len(line); k++ {
@@ -502,8 +652,7 @@ func (t Text) Paragraphs() iter.Seq2[int, Paragraph] {
 				}
 				par.Runs = append(par.Runs, Run{Text: line[off:end], Attributes: r.a})
 				off = end
-				return true
-			})
+			}
 			if !yield(start, par) {
 				return false
 			}
@@ -528,17 +677,18 @@ func (t Text) Runs(start, end int) iter.Seq2[int, Run] {
 		at := t.paraStart(pa)
 		// The byte rune at starts at: found in the tree for the first run,
 		// then carried on from one run to the next, each run's end read on
-		// from its start. The starting run in the first paragraph is sought
-		// by weight so slicing a long paragraph costs the path to start.
+		// from its start.
 		off := -1
-		stopped := false
 		seqEach(t.seq(), pa, func(_ int, p *richPara) bool {
+			// The run start is in found by its runes, in a paragraph of
+			// many: the path to it, not the runs before it.
 			from := 0
 			if at < start {
 				var before int
 				from, before, _ = seqLocate(p.runs, start-at+1)
 				at += before
 			}
+			stopped := false
 			seqEach(p.runs, from, func(_ int, r *attrRun) bool {
 				a, z := max(at, start), min(at+r.n, end, n)
 				if off < 0 {
@@ -552,9 +702,10 @@ func (t Text) Runs(start, end int) iter.Seq2[int, Run] {
 				// A run cut short by end or the end of the text is the last.
 				off = bz
 				at += r.n
-				return at < end
+				stopped = at >= end
+				return !stopped
 			})
-			return !stopped && at < end
+			return !stopped
 		})
 	}
 }
@@ -566,6 +717,9 @@ func (t Text) Slice(start, end int) Text {
 	start, end = max(0, min(start, n)), max(0, min(end, n))
 	if start >= end {
 		return Text{}
+	}
+	if start == 0 && end == n {
+		return t
 	}
 	pa, pz := t.paraAt(start), t.paraAt(end)
 	sa, sz := t.paraStart(pa), t.paraStart(pz)
@@ -579,6 +733,12 @@ func (t Text) Slice(start, end int) Text {
 		if last {
 			to = end - sz
 		}
+		// A whole paragraph already has the runs and end attributes
+		// the slice needs. Text versions share these immutable runs.
+		if from == 0 && (!last || to == p.n) {
+			paras = append(paras, *p)
+			return !last
+		}
 		runs := sliceRuns(p.runs, from, to)
 		n := to - from - 1
 		if last {
@@ -590,7 +750,7 @@ func (t Text) Slice(start, end int) Text {
 	})
 	_, rest := rope.Split(t.text, rope.ByteOfRune(t.text, start))
 	mid, _ := rope.Split(rest, rope.ByteOfRune(rest, end-start))
-	return Text{text: mid, paras: seqBuild(paras)}
+	return Text{text: mid, paras: seqBuild(paras), blocks: countBlocks(paras)}
 }
 
 // Replace returns the text with the runes from start to end replaced by
@@ -605,6 +765,19 @@ func (t Text) Slice(start, end int) Text {
 // Enter there moves the paragraph down; the new paragraphs have none; and
 // paragraphs joined keep the first's, unless nothing of it is left.
 func (t Text) Replace(start, end int, with Text) Text {
+	// Copy the paragraph headers once so changing their IDs cannot
+	// affect the source document. The runs remain immutable.
+	src := with.seq()
+	frag := make([]richPara, seqLen(src))
+	seqEach(src, 0, func(i int, p *richPara) bool {
+		frag[i] = *p
+		return true
+	})
+	return t.replaceFragment(start, end, with.text, frag)
+}
+
+// replaceFragment takes ownership of the nonempty paragraph slice.
+func (t Text) replaceFragment(start, end int, text *rope.Node, frag []richPara) Text {
 	n := t.Len()
 	start, end = max(0, min(start, end, n)), max(0, min(max(start, end), n))
 	pa, pz := t.paraAt(start), t.paraAt(end)
@@ -615,12 +788,6 @@ func (t Text) Replace(start, end int, with Text) Text {
 	tail := sliceRuns(last.runs, end-sz, last.n+1)
 	headN, tailN := start-sa, last.n-(end-sz)
 
-	var frag []richPara
-	seqEach(with.seq(), 0, func(_ int, p *richPara) bool {
-		frag = append(frag, *p)
-		return true
-	})
-	out := make([]richPara, 0, len(frag))
 	if len(frag) == 1 {
 		f := frag[0]
 		runs := joinRuns(joinRuns(head, sliceRuns(f.runs, 0, f.n)), tail)
@@ -631,11 +798,12 @@ func (t Text) Replace(start, end int, with Text) Text {
 		case f.n > 0:
 			style = f.style
 		}
+		id := last.id
 		style.ID = last.style.ID
 		if headN > 0 || f.n > 0 {
-			style.ID = first.style.ID
+			style.ID, id = first.style.ID, first.id
 		}
-		out = append(out, richPara{id: first.id, style: style, n: headN + f.n + tailN, runs: runs})
+		frag[0] = richPara{id: id, style: style, n: headN + f.n + tailN, runs: runs}
 	} else {
 		// Split at its start, the paragraph's text goes to the last part,
 		// with its ID.
@@ -649,11 +817,14 @@ func (t Text) Replace(start, end int, with Text) Text {
 		if moved {
 			style.ID = ""
 		}
-		out = append(out, richPara{id: first.id, style: style, n: headN + f.n, runs: joinRuns(head, f.runs)})
-		for _, f := range frag[1 : len(frag)-1] {
-			f.id = paraIDs.Add(1)
-			f.style.ID = ""
-			out = append(out, f)
+		firstID := first.id
+		if moved {
+			firstID = paraIDs.Add(1)
+		}
+		frag[0] = richPara{id: firstID, style: style, n: headN + f.n, runs: joinRuns(head, f.runs)}
+		for i := 1; i < len(frag)-1; i++ {
+			frag[i].id = paraIDs.Add(1)
+			frag[i].style.ID = ""
 		}
 		f = frag[len(frag)-1]
 		style, id := last.style, paraIDs.Add(1)
@@ -666,16 +837,18 @@ func (t Text) Replace(start, end int, with Text) Text {
 			id = last.id
 			style.ID = last.style.ID
 		case moved:
+			id = first.id
 			style.ID = first.style.ID
 		}
 		runs := joinRuns(sliceRuns(f.runs, 0, f.n), tail)
-		out = append(out, richPara{id: id, style: style, n: f.n + tailN, runs: runs})
+		frag[len(frag)-1] = richPara{id: id, style: style, n: f.n + tailN, runs: runs}
 	}
 	left, rest := rope.Split(t.text, rope.ByteOfRune(t.text, start))
 	_, right := rope.Split(rest, rope.ByteOfRune(rest, end-start))
 	return Text{
-		text:  rope.Join(rope.Join(left, with.text), right),
-		paras: seqReplace(s, pa, pz+1, out),
+		text:   rope.Join(rope.Join(left, text), right),
+		paras:  seqReplace(s, pa, pz+1, frag),
+		blocks: t.blocks - countBlocksIn(s, pa, pz) + countBlocks(frag),
 	}
 }
 
@@ -684,7 +857,7 @@ func (t Text) Replace(start, end int, with Text) Text {
 // of the paragraph holding start.
 func (t Text) ReplaceString(start, end int, s string, a Attributes) Text {
 	style := t.ParagraphStyleAt(start)
-	var frag []richPara
+	frag := make([]richPara, 0, 1+strings.Count(s, "\n"))
 	for rest := s; ; {
 		line, after, more := strings.Cut(rest, "\n")
 		runs := appendRuns(nil, line, a)
@@ -694,7 +867,7 @@ func (t Text) ReplaceString(start, end int, s string, a Attributes) Text {
 		}
 		rest = after
 	}
-	return t.Replace(start, end, Text{text: rope.Build(s), paras: seqBuild(frag)})
+	return t.replaceFragment(start, end, rope.Build(s), frag)
 }
 
 // Insert returns the text with with inserted at rune i.
@@ -735,20 +908,21 @@ func (t Text) Format(start, end int, fn func(a *Attributes)) Text {
 		}
 		left, rest := splitRunsAt(p.runs, from)
 		mid, right := splitRunsAt(rest, to-from)
+		var runs []attrRun
 		paraChanged := false
-		flat := make([]attrRun, 0, seqLen(mid))
-		seqEach(mid, 0, func(_ int, r *attrRun) bool {
+		for r := range eachRun(mid) {
 			b := r.a
 			fn(&b)
 			b.Attachment = r.a.Attachment
 			paraChanged = paraChanged || b != r.a
-			flat = appendRun(flat, attrRun{r.n, b})
-			return true
-		})
+			runs = appendRun(runs, attrRun{r.n, b})
+		}
 		changed = changed || paraChanged
 		q := *p
 		if paraChanged {
-			q.runs = joinRuns(joinRuns(left, seqBuild(flat)), right)
+			// Only the runs formatted are new: those around them are
+			// the paragraph's.
+			q.runs = joinRuns(joinRuns(left, seqBuild(runs)), right)
 		}
 		out = append(out, q)
 		at += p.n + 1
@@ -757,7 +931,7 @@ func (t Text) Format(start, end int, fn func(a *Attributes)) Text {
 	if !changed {
 		return t
 	}
-	return Text{text: t.text, paras: seqReplace(t.seq(), pa, pz+1, out)}
+	return Text{text: t.text, paras: seqReplace(t.seq(), pa, pz+1, out), blocks: t.blocks - countBlocksIn(t.seq(), pa, pz) + countBlocks(out)}
 }
 
 // FormatParagraphs returns the text with fn changing the styles of the
@@ -784,7 +958,7 @@ func (t Text) formatParas(pa, pz int, fn func(p *ParagraphStyle)) Text {
 	if !changed {
 		return t
 	}
-	return Text{text: t.text, paras: seqReplace(t.seq(), pa, pz+1, out)}
+	return Text{text: t.text, paras: seqReplace(t.seq(), pa, pz+1, out), blocks: t.blocks - countBlocksIn(t.seq(), pa, pz) + countBlocks(out)}
 }
 
 // paragraphSpan returns the paragraphs a selection from start to end

@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"bytes"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -103,6 +104,26 @@ func settle(h *fakeHost) {
 	})
 }
 
+func TestKeyboardNames(t *testing.T) {
+	for _, tc := range []struct {
+		kind platform.KeyboardKind
+		want string
+	}{
+		{platform.KeyboardDefault, ""},
+		{platform.KeyboardEmail, "email"},
+		{platform.KeyboardNumber, "number"},
+		{platform.KeyboardDecimal, "decimal"},
+		{platform.KeyboardPhone, "phone"},
+		{platform.KeyboardURL, "url"},
+		{platform.KeyboardSearch, "search"},
+		{platform.KeyboardASCII, "ascii"},
+	} {
+		if got := keyboardNames[tc.kind]; got != tc.want {
+			t.Errorf("keyboardNames[%d] = %q, want %q", tc.kind, got, tc.want)
+		}
+	}
+}
+
 // The keyboard edits the document through its client, by UTF-16 offsets, and
 // gets the state after each edit in the answer.
 func TestKeyboardEdits(t *testing.T) {
@@ -192,6 +213,41 @@ func TestSecureDeletesByKeys(t *testing.T) {
 	}
 }
 
+// An input method deletes all the text around the selection with counts of
+// Int.MAX_VALUE, as WeType's swipe up from backspace clears the field: the
+// document takes ranges within it, and a password as many keys as it can
+// hold, not two billion.
+func TestKeyboardDeletesAll(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	c := &textClient{text: "hello world", sel: platform.TextRange{Start: 5, End: 5}}
+	set := func(secure bool) {
+		onMain(b, func() {
+			w.s.SetTextInput(platform.TextInputState{Active: true, Client: c, Traits: platform.TextTraits{Secure: secure}})
+		})
+	}
+	del := func() {
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventTextDelete)
+				wr.Int(w.id)
+				wr.Int(math.MaxInt32)
+				wr.Int(math.MaxInt32)
+			}), true)
+		})
+	}
+	set(false)
+	del()
+	if c.text != "" || c.sel != (platform.TextRange{}) {
+		t.Errorf("deleted all: %q, selection %v", c.text, c.sel)
+	}
+	set(true)
+	del()
+	if n := wh.kinds(platform.KeyPressed); n != 2*textWindow {
+		t.Errorf("password: %d keys", n)
+	}
+}
+
 // Frames stop in the background, where iOS ends apps that use the GPU, and the
 // one held back draws as the app comes back.
 func TestNoFramesInBackground(t *testing.T) {
@@ -275,6 +331,69 @@ func TestEarlyEvents(t *testing.T) {
 	early.events = nil
 }
 
+// File URLs from the mobile host reach the app as decoded local paths, while
+// other URLs remain URL events.
+func TestOpenURLs(t *testing.T) {
+	_, h, a := startBackendApp(t)
+	h.onUI(func() {
+		deliver(encodeEvent(func(w *wire.Writer) {
+			w.Uvarint(wire.EventOpenURLs)
+			w.Strings([]string{
+				"file:///var/mobile/My%20Song%20%E6%AD%8C.flac",
+				"file://localhost/var/mobile/a%20b.txt",
+				"myapp://open?x=1",
+			})
+		}), true)
+	})
+	wait.Until(t, "the open URL events", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.urls) == 1 && len(a.files) == 2
+	})
+	a.mu.Lock()
+	urls, files := slices.Clone(a.urls), slices.Clone(a.files)
+	a.mu.Unlock()
+	if !slices.Equal(urls, []string{"myapp://open?x=1"}) {
+		t.Errorf("URLs = %q, want [myapp://open?x=1]", urls)
+	}
+	if !slices.Equal(files, []string{"/var/mobile/My Song 歌.flac", "/var/mobile/a b.txt"}) {
+		t.Errorf("files = %q, want decoded local paths", files)
+	}
+}
+
+// Non-local and malformed file URLs stay URL events, and URL metadata is not
+// included in paths delivered to the file handler.
+func TestOpenURLsFileURLValidation(t *testing.T) {
+	_, h, a := startBackendApp(t)
+	h.onUI(func() {
+		deliver(encodeEvent(func(w *wire.Writer) {
+			w.Uvarint(wire.EventOpenURLs)
+			w.Strings([]string{
+				"file:///var/mobile/with%20metadata.flac?download=1#part",
+				"file://server/var/mobile/remote.txt",
+				"file://localhost/var/mobile/bad%zz.txt",
+			})
+		}), true)
+	})
+	wait.Until(t, "the validated file URL events", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return len(a.urls) == 2 && len(a.files) == 1
+	})
+	a.mu.Lock()
+	urls, files := slices.Clone(a.urls), slices.Clone(a.files)
+	a.mu.Unlock()
+	if !slices.Equal(urls, []string{
+		"file://server/var/mobile/remote.txt",
+		"file://localhost/var/mobile/bad%zz.txt",
+	}) {
+		t.Errorf("URLs = %q, want non-local or malformed file URLs", urls)
+	}
+	if !slices.Equal(files, []string{"/var/mobile/with metadata.flac"}) {
+		t.Errorf("files = %q, want query and fragment stripped", files)
+	}
+}
+
 // A plugin's method answers through its request, or with its error.
 func TestPluginCall(t *testing.T) {
 	b, h := startBackend(t)
@@ -337,6 +456,59 @@ func TestHeldViews(t *testing.T) {
 	onMain(b, func() { v.Close() })
 	if !child.closed || len(w.children) != 0 {
 		t.Errorf("closed %v, children %d", child.closed, len(w.children))
+	}
+}
+
+// ScrollToContainer reaches the host on CreateWindow for embedded web views.
+func TestHeldWebViewScrollToContainer(t *testing.T) {
+	b, h := startBackend(t)
+	w, _ := surfaceWindow(t, b, h)
+	var mu sync.Mutex
+	var got []bool
+	h.mu.Lock()
+	h.answer = func(op uint64, r *wire.Reader) []byte {
+		if op == wire.CallCreateWindow {
+			_ = r.Int()     // ID
+			_ = r.Bool()    // Surface
+			_ = r.Bool()    // OwnScene
+			_ = r.Int()     // Background
+			_ = r.Bool()    // HasBackground
+			_ = r.Strings() // Schemes
+			_ = r.Strings() // Scripts
+			_ = r.Strings() // ScriptFlags
+			_ = r.String()  // UserAgent
+			_ = r.String()  // UserAgentSuffix
+			_ = r.Bool()    // Inspectable
+			_ = r.Bool()    // Autoplay
+			_ = r.Bool()    // SwipeNavigation
+			_ = r.Bool()    // PinchZoom
+			_ = r.Bool()    // NoBackgroundThrottling
+			stc := r.Bool() // ScrollToContainer
+			parent := r.Int()
+			if parent == w.id {
+				mu.Lock()
+				got = append(got, stc)
+				mu.Unlock()
+			}
+		}
+		return nil
+	}
+	h.mu.Unlock()
+
+	for _, on := range []bool{true, false} {
+		onMain(b, func() {
+			v, err := w.s.NewWebView(&platform.WindowOptions{ScrollToContainer: on}, &winHandler{})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			v.Close()
+		})
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || !got[0] || got[1] {
+		t.Fatalf("CreateWindow.ScrollToContainer = %v, want [true false]", got)
 	}
 }
 
@@ -487,5 +659,95 @@ func TestThemeChangedInBackground(t *testing.T) {
 	bg(false)
 	if n := a.themes.Load(); n != 1 {
 		t.Errorf("told %d times", n)
+	}
+}
+
+// Frame requests made in the background, such as after a memory warning, do
+// not wake the host's display loop until the app returns to the foreground.
+func TestRequestFrameDeferredInBackground(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	bg := func(on bool) {
+		h.onUI(func() {
+			deliver(encodeEvent(func(wr *wire.Writer) {
+				wr.Uvarint(wire.EventBackground)
+				wr.Bool(on)
+			}), true)
+		})
+		settle(h)
+	}
+	bg(true)
+	h.mu.Lock()
+	h.calls = nil
+	h.mu.Unlock()
+	onMain(b, func() { w.s.RequestFrame() })
+	settle(h)
+	if h.called(wire.CallRequestFrame) {
+		t.Fatal("requested a frame from the host while in the background")
+	}
+	h.onUI(func() {
+		deliver(encodeEvent(func(wr *wire.Writer) {
+			wr.Uvarint(wire.EventMemoryWarning)
+		}), true)
+	})
+	settle(h)
+	if wh.kinds(platform.SurfaceLowMemory) != 1 {
+		t.Fatalf("low memory events = %d, want 1", wh.kinds(platform.SurfaceLowMemory))
+	}
+	if h.called(wire.CallRequestFrame) {
+		t.Fatal("memory warning requested a frame from the host while in the background")
+	}
+	bg(false)
+	wait.Until(t, "the deferred frame to be asked for", func() bool { return h.called(wire.CallRequestFrame) })
+}
+
+// A pen (an Apple Pencil, a stylus) presses, moves and lifts as a pointer
+// of its own, with its pressure, as on the desktop; a mouse stays a mouse.
+func TestPenIsAPen(t *testing.T) {
+	b, h := startBackend(t)
+	w, wh := surfaceWindow(t, b, h)
+	onMain(b, func() {
+		for _, e := range []wire.TouchEvent{
+			{Phase: "down", Kind: "pen", X: 10, Y: 20, Pressure: 0.25, Buttons: 1, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90},
+			{Phase: "move", Kind: "pen", X: 12, Y: 22, Pressure: 0.75, Buttons: 1, Time: 10.5, TiltX: -30, TiltY: 20, Twist: 180},
+			{Phase: "up", Kind: "pen", X: 12, Y: 22, Pressure: 0, Buttons: 1, Time: 10.75, TiltX: -40, TiltY: 25, Twist: 270},
+			{Phase: "move", Kind: "mouse", X: 30, Y: 40, Pressure: 0.5},
+		} {
+			e.ID, e.Pointer = w.id, 1
+			w.s.touch(&e)
+		}
+	})
+	wh.mu.Lock()
+	defer wh.mu.Unlock()
+	var got []platform.SurfaceEvent
+	for _, e := range wh.events {
+		switch e.Kind {
+		case platform.PointerDown, platform.PointerMove, platform.PointerUp:
+			got = append(got, e)
+		}
+	}
+	want := []struct {
+		kind     platform.SurfaceEventKind
+		pointer  platform.PointerKind
+		pressure float64
+		time     float64
+		tiltX    int
+		tiltY    int
+		twist    int
+	}{
+		{platform.PointerDown, platform.PointerPen, 0.25, 10250, -20, 15, 90},
+		{platform.PointerMove, platform.PointerPen, 0.75, 10500, -30, 20, 180},
+		{platform.PointerUp, platform.PointerPen, 0, 10750, -40, 25, 270},
+		{platform.PointerMove, platform.PointerMouse, 0, 0, 0, 0, 0},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%d pointer events, want %d: %+v", len(got), len(want), got)
+	}
+	for i, e := range got {
+		if w := want[i]; e.Kind != w.kind || e.Pointer != w.pointer || e.Pressure != w.pressure || e.Time != w.time ||
+			e.TiltX != w.tiltX || e.TiltY != w.tiltY || e.Twist != w.twist {
+			t.Errorf("event %d: %+v, want kind %v pointer %v pressure %v time %v tilt %v/%v twist %v", i, e,
+				w.kind, w.pointer, w.pressure, w.time, w.tiltX, w.tiltY, w.twist)
+		}
 	}
 }
