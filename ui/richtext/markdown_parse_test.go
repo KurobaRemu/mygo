@@ -9,7 +9,6 @@ import (
 
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/markdown"
 )
 
 // dump writes the paragraphs of t, their styles and runs, to compare.
@@ -36,7 +35,7 @@ func TestParseMarkdown(t *testing.T) {
 	// Markdown has no alignment.
 	var paras []Paragraph
 	for _, p := range want.Paragraphs() {
-		p.Style.Align = ui.Start
+		p.Style.Align = AlignStart
 		paras = append(paras, p)
 	}
 	want = TextOf(paras...)
@@ -63,8 +62,8 @@ func TestParseMarkdown(t *testing.T) {
 		{"a  \nb", TextOf(para(ParagraphStyle{}, Run{Text: "a"}), para(ParagraphStyle{}, Run{Text: "b"}))},
 		{"1. a\\\n   b", TextOf(para(ParagraphStyle{List: Numbers}, Run{Text: "a"}), para(ParagraphStyle{Indent: 1}, Run{Text: "b"}))},
 		{"| a | b |\n|---|---|\n| 1 | **2** |", TextOf(
-			para(ParagraphStyle{}, Run{Text: "a\tb", Attributes: bold}),
-			para(ParagraphStyle{}, Run{Text: "1\t"}, Run{Text: "2", Attributes: bold}),
+			para(ParagraphStyle{Row: HeaderRow, Columns: "--"}, Run{Text: "a\tb"}),
+			para(ParagraphStyle{Row: BodyRow, Columns: "--"}, Run{Text: "1\t"}, Run{Text: "2", Attributes: bold}),
 		)},
 		{"x <u>under *it*</u> <b>b</b>", TextOf(para(ParagraphStyle{}, Run{Text: "x "}, Run{Text: "under ", Attributes: Attributes{Underline: true}},
 			Run{Text: "it", Attributes: Attributes{Underline: true, Italic: true}}, Run{Text: " "}, Run{Text: "b", Attributes: bold}))},
@@ -172,34 +171,24 @@ func normalize(t Text) []Paragraph {
 	return out
 }
 
-// TestPasteFromMarkdownView copies a Markdown view's selection and pastes
-// it into the editor with its formatting, through HTML, and pastes the
-// Markdown that Markdown apps copy.
-func TestPasteFromMarkdownView(t *testing.T) {
-	src := "## Plan\n\nSome **bold** and `code`.\n\n- [x] done\n"
-	view := ui.NewTester(func(c *ui.Context) { markdown.View(c, src, nil) }, 500, 300)
-	view.Click("Plan")
-	view.Key(ui.Cmd, ui.KeyA)
-	view.Key(ui.Cmd, ui.KeyC)
-	data := view.ClipboardData()
-	for _, f := range []transfer.Format{transfer.Text, transfer.HTML, transfer.Markdown} {
-		if _, err := data.Read(f); err != nil {
-			t.Fatalf("no %s copied", f)
-		}
-	}
+// TestPasteHTMLAndMarkdown pastes a text's HTML and the Markdown that
+// Markdown apps copy, with its formatting.
+func TestPasteHTMLAndMarkdown(t *testing.T) {
 	want := TextOf(
 		Paragraph{Style: ParagraphStyle{Heading: 2}, Runs: []Run{{Text: "Plan"}}},
 		Paragraph{Runs: []Run{{Text: "Some "}, {Text: "bold", Attributes: Attributes{Weight: 700}}, {Text: " and "}, {Text: "code", Attributes: Attributes{Code: true}}, {Text: "."}}},
 		Paragraph{Style: ParagraphStyle{List: Tasks, Checked: true}, Runs: []Run{{Text: "done"}}},
 	)
-	for _, only := range []transfer.Format{transfer.HTML, transfer.Markdown} {
-		b, _ := data.Read(only)
+	for _, c := range []struct {
+		f transfer.Format
+		b string
+	}{{transfer.HTML, want.HTML()}, {transfer.Markdown, "## Plan\n\nSome **bold** and `code`.\n\n- [x] done\n"}} {
 		doc := NewDocument(Text{})
 		tt, _ := richTester(t, doc)
-		tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(only, b), transfer.Bytes(transfer.Text, []byte("plain")))))
+		tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(c.f, []byte(c.b)), transfer.Bytes(transfer.Text, []byte("plain")))))
 		tt.Key(ui.Cmd, ui.KeyV)
 		if dump(doc.Text()) != dump(want) {
-			t.Errorf("pasted from %s %q:\n%s\nwant\n%s", only, b, dump(doc.Text()), dump(want))
+			t.Errorf("pasted from %s %q:\n%s\nwant\n%s", c.f, c.b, dump(doc.Text()), dump(want))
 		}
 	}
 }
@@ -262,9 +251,9 @@ func TestParseMarkdownEdgeCases(t *testing.T) {
 			want: TextOf(
 				para(ParagraphStyle{CodeBlock: true}),
 				para(ParagraphStyle{List: Bullets}),
-				para(ParagraphStyle{Indent: 1, CodeBlock: true}, Run{Text: "a"}),
-				para(ParagraphStyle{Indent: 1, CodeBlock: true}),
-				para(ParagraphStyle{Indent: 1, CodeBlock: true}, Run{Text: "b"}),
+				para(ParagraphStyle{Indent: 1, CodeBlock: true, CodeInfo: "go"}, Run{Text: "a"}),
+				para(ParagraphStyle{Indent: 1, CodeBlock: true, CodeInfo: "go"}),
+				para(ParagraphStyle{Indent: 1, CodeBlock: true, CodeInfo: "go"}, Run{Text: "b"}),
 				para(ParagraphStyle{List: Bullets}),
 			),
 		},
@@ -282,9 +271,9 @@ func TestParseMarkdownEdgeCases(t *testing.T) {
 			name: "table_breaks_in_header_and_cells",
 			src:  "| **a<br>b** | c |\n|---|---|\n| **x**<br> | *y* |\n| | |",
 			want: TextOf(
-				para(ParagraphStyle{}, Run{Text: "a\nb\tc", Attributes: bold}),
-				para(ParagraphStyle{}, Run{Text: "x", Attributes: bold}, Run{Text: "\n\t"}, Run{Text: "y", Attributes: italic}),
-				para(ParagraphStyle{}, Run{Text: "\t"}),
+				para(ParagraphStyle{Row: HeaderRow, Columns: "--"}, Run{Text: "a\u2028b", Attributes: bold}, Run{Text: "\tc"}),
+				para(ParagraphStyle{Row: BodyRow, Columns: "--"}, Run{Text: "x", Attributes: bold}, Run{Text: "\u2028\t"}, Run{Text: "y", Attributes: italic}),
+				para(ParagraphStyle{Row: BodyRow, Columns: "--"}, Run{Text: "\t"}),
 			),
 		},
 		{
@@ -508,6 +497,14 @@ func TestMarkdownUnderItem(t *testing.T) {
 		{TextOf(p(item, "a"), p(ParagraphStyle{Indent: 1, Heading: 2}, "h")), "- a\n\n  ## h", true},
 		{TextOf(p(num, ""), p(ParagraphStyle{Indent: 1, CodeBlock: true}, "x")), "1. \n   ```\n   x\n   ```", true},
 		{TextOf(p(item, ""), p(ParagraphStyle{Indent: 1, Quote: true}, "q")), "- \n  > q", true},
+		{TextOf(p(item, ""),
+			rowPara(ParagraphStyle{Row: HeaderRow, Columns: "--", Indent: 1}, Run{Text: "a\tb"}),
+			rowPara(ParagraphStyle{Row: BodyRow, Columns: "--", Indent: 1}, Run{Text: "1\t2"})),
+			"- \n  | a | b |\n  | --- | --- |\n  | 1 | 2 |", true},
+		{TextOf(p(num, ""),
+			rowPara(ParagraphStyle{Row: HeaderRow, Columns: "--", Indent: 1}, Run{Text: "a\tb"}),
+			rowPara(ParagraphStyle{Row: BodyRow, Columns: "--", Indent: 1}, Run{Text: "1\t2"})),
+			"1. \n   | a | b |\n   | --- | --- |\n   | 1 | 2 |", true},
 		{TextOf(p(ParagraphStyle{List: Bullets, Quote: true}, "a"), p(ParagraphStyle{Indent: 1, Quote: true}, "b")), "> - a\n>\n>   b", true},
 		{TextOf(p(num, "a"), p(ParagraphStyle{Indent: 1, Quote: true}, "q")), "1. a\n\n   > q", true},
 		// Not under an item: indented no further, which would be code.

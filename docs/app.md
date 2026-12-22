@@ -87,7 +87,7 @@ mygo.App.OnActivate(func(hasVisibleWindows bool) {
 - `App.Quit()` closes every window, which `OnClose` listeners can refuse,
   then quits; `OnBeforeQuit` and `OnWillQuit` listeners can cancel it too.
   Cmd+Q, the Quit menu item and Ctrl+C in the terminal (SIGINT and SIGTERM)
-  quit the same way; a second signal exits at once.
+  quit the same way on desktops; a second signal exits at once.
 - When one of them cancels the quit, `OnQuitCanceled` runs: an app that set
   its own quitting state in `OnBeforeQuit` clears it there, or it would go on
   running with that state set. The windows a canceled `OnWillQuit` had
@@ -101,6 +101,11 @@ mygo.App.OnActivate(func(hasVisibleWindows bool) {
   only finishes. Linux tells MyGo of no session end: shutdown, and a
   logout that stops the user's processes, send SIGTERM, which quits like
   `App.Quit()`.
+- On iOS and Android the system ends apps, and a SIGTERM is the system
+  ending the process: it runs what the system's own termination runs (the
+  quit listeners with `SessionEnding` set and the windows' `OnClose`, which
+  can't cancel it, then `OnQuit`), and the process ends by SIGTERM, after
+  at most two seconds should the main thread not get to them.
 - `App.Exit(code)` exits right away, without events.
 - `App.Relaunch()` quits, then starts the app again with the same
   arguments, for example after a setting that needs a restart.
@@ -144,6 +149,17 @@ command lines: a launch meanwhile, such as `Relaunch`'s or an update's,
 waits for it to exit, however long that takes, and then runs. The system
 releases the lock when the process ends, also when it crashes or is killed,
 and the processes the app started don't keep it.
+
+The lock and the socket that carries command lines live in a folder only
+the user can reach. If there is none (another user made it first, say),
+`RequestSingleInstanceLock` logs why and returns true: the app runs without
+the lock. That is also the case in a sandbox of its own user namespace
+without `XDG_RUNTIME_DIR`, where the temporary folder's owner, root, shows
+as `nobody`: nothing tells that another user cannot rename what is in it.
+
+Android and iOS run one instance of an app themselves and hand it later
+launches, whose URLs reach [`OnOpenURL`](#deep-links): there
+`RequestSingleInstanceLock` returns true and takes no lock.
 
 ## Deep links
 
@@ -209,8 +225,44 @@ It also gets files dropped on the app's Dock icon (macOS) and files passed
 on the command line. As with deep links, the single instance lock makes the
 first instance get the files of later ones on Windows and Linux.
 
+For command-line launches, including `go run`, call
+`mygo.App.SetOpenFileExtensions("md", ".markdown")` before `Run` to add file
+types to the ones from `fileAssociations`. The match uses the last
+extension and ignores case. Calling it again replaces the runtime list,
+and calling it with none clears that list. The running instance uses its
+current list for forwarded launches. Declare system file associations in
+`mygo.config.ts` for the file manager to offer the app.
+
+On phones, the Files app offers the app for these files. iOS hands
+`App.OnOpenFile` the document where it is, which the app may read and write;
+Android hands it a copy in the app's cache, and also lists the app in the
+Share sheet for the files' MIME types, one file or many.
+
 Apps whose windows each show a file get this and the rest of what
 document-based apps do from [documents](documents.md).
+
+## Shared text on Android
+
+Set `android.receiveSharedText` to `true` in [the configuration](configuration.md)
+to appear in the Share sheet for plain text and links. This works without
+`fileAssociations`. Register before `Run` to receive the share that starts the app.
+
+```go
+mygo.App.OnOpenShare(func(s mygo.IncomingShare) {
+	fmt.Println(s.Text, s.URL)
+})
+```
+
+MyGo reads `EXTRA_TEXT` (one value or a list) before the items in `ClipData`.
+Within a share, each distinct nonblank text triggers one callback, in order.
+`Text` keeps the original spacing.
+
+`URL` holds an HTTP or HTTPS link. With one text, MyGo pairs it with the
+first valid link in the intent data or `ClipData`. With several texts, it
+keeps links with their own items. A whole URL in `Text` also fills an
+empty `URL`. Any remaining distinct links arrive with empty `Text`.
+Shared links do not trigger `OnOpenURL`. Files still reach `OnOpenFile`
+separately.
 
 ## Recent documents
 
@@ -339,8 +391,9 @@ whatever the app is written in.
 ## The Dock and the taskbar
 
 - `App.SetBadgeCount(n)` shows a count on the app's icon: the Dock (macOS),
-  the taskbar buttons of its windows (Windows, past 99 as 99+), or the
-  launcher entry (Linux docks that support it); zero clears it.
+  the taskbar buttons of its windows (Windows, past 99 as 99+), the
+  launcher entry (Linux docks that support it), or the Home Screen icon
+  (iOS, once badges are allowed); zero clears it.
 - `App.Dock` controls the Dock icon on macOS: `SetBadge` shows any text,
   `Bounce` asks for attention, `SetIcon` replaces the icon, `SetMenu` adds
   items to its menu (see [the Dock menu](menus.md#the-dock-menu)), and
@@ -441,7 +494,9 @@ setting.
 local and session storage, IndexedDB, service workers and caches, for
 example when the user signs out. Open pages keep what they hold in memory
 until they reload. It clears the default session; `Session.ClearData`
-clears another, or some kinds of data only.
+clears another, or some kinds of data only. On Android it can clear
+cookies alone (`SiteDataCookies`), and other kinds fail with
+`ErrUnsupported`: Android's web view has no call that clears them.
 
 ### Cookies
 
@@ -509,6 +564,18 @@ WebKitGTK 2.42 or newer, and `Set` libsoup 2.70 or newer; WebKitGTK keeps
 the cookies in `cookies.sqlite` of the app's user data directory
 (`~/.config/<Name>`).
 
+On phones the methods work too, so an app that signs the user in through
+a page reads the session's cookies, `HttpOnly` ones included, as on the
+desktop. On iOS they are the `WKHTTPCookieStore` of the session's
+`WKWebsiteDataStore`, which takes all of `CookieFilter`. On Android they
+are `CookieManager`'s, which the app's web views share: `List` needs a
+`URL`, as Android's web view lists only the cookies a request sends
+(with their attributes where Android System WebView has
+`GET_COOKIE_INFO`, as current versions do, and `ErrUnsupported` on older
+ones), and `Delete` sets an expired cookie of the same name, domain and
+path in its place. Sessions other than the default one are unsupported
+on Android, so their cookies are too (`ErrUnsupported`).
+
 ### Sessions
 
 Every page shows in the default session unless `PageOptions.Session` names
@@ -542,9 +609,52 @@ before its first page opens goes to that page. `mygo.Cookies` and
 `mygo.DefaultSession()` returns too. A window a page opens with
 `window.open` or a `target="_blank"` link is in its opener's session,
 whatever the `Session` of the options the open handler returns. Custom
-protocols (`mygo.Protocol`) serve the pages of every session, and a web
+protocols (package `protocol`) serve the pages of every session, and a web
 view in [native UI](ui/web-view.md) takes a session in its `PageOptions`
 too.
+
+Use `NewSessionWithOptions(SessionOptions{Name: "work", Proxy: proxy})` for a
+persistent proxied session, or set `Ephemeral: true` and omit the name for a
+fresh private session. A nil proxy uses system settings. Supply a
+`SessionProxyConfig` with an HTTP URL containing a numeric IP and explicit
+port, and optional Basic credentials; hostnames are rejected so the proxy
+endpoint cannot be redirected by DNS resolution or rebinding and so proxy auth
+challenges match unambiguously across platforms. Reopening a name with different
+options returns an error. `NewSession(name)` retrieves the existing session with
+its original settings.
+
+- macOS 14 and later configure a Network.framework HTTP CONNECT proxy on the
+  `WKWebsiteDataStore` with direct failover disabled (used for both `http://`
+  and `https://`). Network.framework still bypasses loopback destinations
+  (`127.0.0.1`, `::1`), and `SessionProxyConfig` does not disable WebRTC UDP on
+  macOS; apps enforcing SSRF boundaries must block loopback/WebRTC separately.
+  Older macOS versions and non-desktop platforms return an error matching
+  `errors.ErrUnsupported`.
+- Linux applies WebKitGTK's `WebKitNetworkProxySettings` with an empty ignore
+  list to the session (using `CONNECT` for `https://` and standard absolute-URI
+  HTTP proxy forwarding for `http://`, including loopback `127.0.0.1`) and
+  answers Basic proxy challenges through the web view's `authenticate` signal.
+  `SessionProxyConfig` does not disable WebRTC UDP on Linux. Authenticated
+  proxies on Linux require a libsoup 3 build carrying the CVE-2026-66339 fix
+  (unpatched libsoup sends `Proxy-Authorization` to tunneled HTTPS origins).
+- On Windows, each proxied session gets its own WebView2 environment and browser
+  process, which costs extra memory. It uses `CONNECT` for `https://` and
+  standard HTTP proxy forwarding for `http://`, routes loopback through the
+  proxy (`<-loopback>`), and disables QUIC and non-proxied WebRTC UDP. Its data
+  directory (`WebView2Proxy/<profile>`) is separate from the same name's
+  unproxied storage across app runs. Ephemeral proxied sessions use a disposable
+  directory under `WebView2Proxy` that is removed once WebView2 exits; quitting
+  the app while an ephemeral proxied session is still closing may wait up to
+  1.5 seconds for that cleanup. WebView2 supplies session credentials via CDP
+  `Fetch` for matching HTTP/HTTPS Basic proxy challenges on the page and its
+  auto-attached child targets, once per exchange (WebSocket handshakes reuse
+  cached HTTP/HTTPS credentials, uncached WebSocket-only proxy auth is not
+  intercepted by CDP `Fetch`, and Service Worker `407` challenges fall back to
+  `BasicAuthenticationRequested`). Any data-folder or browser-argument override
+  from environment, process switches, or WebView2 registry policy (including
+  wildcard `*` `AdditionalBrowserArguments` on enterprise-managed machines)
+  prevents proxied environment creation so the proxy cannot be silently
+  bypassed.
 
 `ClearData` takes `SiteDataCookies`, `SiteDataLocalStorage` (with session
 storage), `SiteDataIndexedDB` (with WebSQL), `SiteDataCaches` (the HTTP
@@ -556,6 +666,8 @@ the data the engine keeps for sites, those kinds and the others it has.
 | macOS | `WKWebsiteDataStore dataStoreForIdentifier:` with a UUID made of the name, from macOS 14; before, an in-memory store that lasts until the app quits | `nonPersistentDataStore` |
 | Linux | a web context of its own, with its data in `Sessions/<UUID>` of the user data directory and its caches in that of the cache directory; WebKitGTK 2.16 or newer | a web context with an ephemeral website data manager |
 | Windows | a WebView2 profile, `mygo-<UUID>`, in the app's WebView2 user data; WebView2 Runtime 1.0.1185 or newer | an InPrivate profile, `mygo-private-<n>`, which WebView2 drops with its last web view |
+| iOS | `WKWebsiteDataStore(forIdentifier:)` with a UUID made of the name | `nonPersistent()` |
+| Android | unsupported: `CookieManager` and the web view's storage are the app's, which every page shares | unsupported |
 
 On Windows, the cookies of a session come from a web view of its profile,
 as the default session's do: before one of its windows shows a page, the

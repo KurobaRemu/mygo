@@ -9,7 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 )
 
 // What a language server gives an editor, as Zed shows it: completions,
@@ -95,9 +95,16 @@ type Inlay struct {
 	// a blame: the caret stays before it and a selection to the end of
 	// the line does not cover it, as for a suggestion.
 	Trailing bool
+	// Suffix marks a hint on the text before it, as an inferred type: the
+	// caret at Offset stays before it. Without it the caret is after, as
+	// for a parameter's name, which leads the text that follows.
+	Suffix bool
 	// Ellipsis shortens trailing text to the room left on its last display
 	// row rather than wrapping it onto another row. Empty disables elision.
 	Ellipsis string
+	// Color paints the text instead of the muted default, as a diagnostic
+	// message shows in its severity's color. The zero color keeps the default.
+	Color style.Color
 }
 
 // completions is the list of completions the editor shows.
@@ -293,6 +300,7 @@ func fuzzyScore(text, query string) (int, bool) {
 // acceptCompletion inserts the completion chosen in place of the word
 // typed, at every caret.
 func (ed *editor) acceptCompletion() bool {
+	defer ed.naming("completion")()
 	cc := &ed.complete
 	if !cc.open() {
 		return false
@@ -339,7 +347,7 @@ type hover struct {
 	shown   bool
 	start   int
 	end     int
-	build   func(c *ui.Context)
+	build   func()
 	text    string
 	asked   int // the offset a request was made for
 	restAt  time.Time
@@ -412,7 +420,7 @@ func (ed *editor) diagnosticsAt(off int) []Diagnostic {
 }
 
 // SeverityColor returns the color of diagnostics of a severity.
-func (ct *Theme) SeverityColor(s Severity) ui.Color {
+func (ct *Theme) SeverityColor(s Severity) style.Color {
 	switch s {
 	case SeverityWarning:
 		return ct.Warning
@@ -426,6 +434,7 @@ func (ct *Theme) SeverityColor(s Severity) ui.Color {
 
 // acceptSuggestion inserts the suggestion shown at the caret.
 func (ed *editor) acceptSuggestion() bool {
+	defer ed.naming("completion")()
 	for i, in := range ed.view.inlays {
 		if in.kind == 1 && len(ed.sels) == 1 && ed.sels[0].empty() && ed.sels[0].head == in.at {
 			text := ed.suggestion
@@ -513,7 +522,7 @@ func (ed *editor) setInlays(hints []Inlay) {
 		if h.Trailing {
 			kind = inlayTrailing
 		}
-		ed.view.inlays = append(ed.view.inlays, inlay{at: h.Offset, text: h.Text, kind: kind, ellipsis: h.Ellipsis})
+		ed.view.inlays = append(ed.view.inlays, inlay{at: h.Offset, text: h.Text, kind: kind, suffix: h.Suffix, ellipsis: h.Ellipsis, color: h.Color})
 	}
 	sortInlays(ed.view.inlays)
 	ed.view.inlaysChanged(old)

@@ -223,6 +223,9 @@ func (w *window) installMenu(m *platform.Menu) {
 	if old != 0 {
 		procDestroyMenu.Call(old)
 	}
+	if w.opts.ContentLimits && w.menuShown() {
+		w.keepLimits() // the bar takes its room from the content
+	}
 }
 
 // menuShown reports whether the menu bar is on the window. One that hides
@@ -287,7 +290,8 @@ func (w *window) takeKeyboardForMenus() {
 }
 
 // giveKeyboardBack gives the page the keyboard that takeKeyboardForMenus
-// took, once the menus close, unless it went elsewhere meanwhile.
+// took, or that a page made during the menus waited for, once the menus
+// close, unless it went elsewhere meanwhile.
 func (w *window) giveKeyboardBack() {
 	if !w.menusHaveKeyboard {
 		return

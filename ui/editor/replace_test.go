@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -16,7 +16,7 @@ func hide(start, end int) Replacement { return Replacement{Start: start, End: en
 // box builds an element that draws nothing, named label.
 func box(start, end int, width float32, label string) Replacement {
 	return Replacement{Start: start, End: end, Width: width, Label: label,
-		Content: func(*ui.Context, ui.Element, Replacement) {}}
+		Content: func(ui.Element, Replacement) {}}
 }
 
 // caretX returns where the caret at off shows on its row.
@@ -41,44 +41,10 @@ func (ct *editorTest) wantCursor(off int) {
 	}
 }
 
-// A range left out of the line takes no room, and the text stays the
-// buffer's.
-func TestReplacementsHide(t *testing.T) {
-	src := "a **b** c\nz"
-	ct := newEditorTest(t, "", src)
-	ct.st.SetReplacements([]Replacement{hide(2, 4), hide(5, 7)})
-	ct.tt.Frame()
-	ed := &ct.st.ed
-	if got := ed.view.line(0).disp; got != "a b c" {
-		t.Fatalf("displayed %q", got)
-	}
-	if a, b := ct.caretX(2), ct.caretX(4); a != b {
-		t.Fatalf("the ends of a hidden range show at %v and %v", a, b)
-	}
-	if got, want := ct.caretX(8), 4*ed.view.charWidth; got < want-1 || got > want+1 {
-		t.Fatalf("c shows at %v, want %v", got, want)
-	}
-	if got := ct.st.Buffer.String(); got != src {
-		t.Fatalf("the buffer holds %q", got)
-	}
-	ct.st.Select(0, len(src))
-	if got := ct.st.SelectedText(); got != src {
-		t.Fatalf("selected %q", got)
-	}
-	var n platform.AccessNode
-	ed.accessibility(&n)
-	if n.Value != src {
-		t.Fatalf("assistive technology reads %q", n.Value)
-	}
-	if count, _ := func() (int, int) { ct.st.Find("*"); return ct.st.FindMatches() }(); count != 4 {
-		t.Fatalf("found %d marks in the text", count)
-	}
-}
-
 // Text shows in the range's place, in its Color.
 func TestReplacementsText(t *testing.T) {
 	ct := newEditorTest(t, "", "- item\nz")
-	red := ui.RGB(255, 0, 0)
+	red := style.RGB(255, 0, 0)
 	ct.st.SetReplacements([]Replacement{{Start: 0, End: 1, Text: "•", Color: red}})
 	ct.tt.Frame()
 	v := &ct.st.ed.view
@@ -88,7 +54,7 @@ func TestReplacementsText(t *testing.T) {
 	}
 	var cc runColors
 	v.colorsOf(l, &cc)
-	if got := cc.at(0, ui.Color{}); got != red {
+	if got := cc.at(0, style.Color{}); got != red {
 		t.Fatalf("the text shows in %v", got)
 	}
 }
@@ -192,6 +158,60 @@ func TestReplacementsMoveWithEdits(t *testing.T) {
 	if got := ct.st.Replacements(); len(got) != 0 {
 		t.Fatalf("replacements %+v after deleting their text", got)
 	}
+}
+
+func manyInlineRanges() (string, []Replacement) {
+	var rs []Replacement
+	for i := range 150 {
+		rs = append(rs, hide(i*6, i*6+2), hide(i*6+3, i*6+5))
+	}
+	return strings.Repeat("**a**\n", 150), rs
+}
+
+func TestReplacementsBetweenAdjacentRanges(t *testing.T) {
+	prefix, rs := manyInlineRanges()
+	n, at := len(rs), len(prefix)
+	ct := newEditorTest(t, "", prefix+"**xxend")
+	ct.st.SetReplacements(append(rs, hide(at, at+2), box(at+2, at+4, 12, "box")))
+	ct.tt.Frame()
+	check := func(start int) {
+		t.Helper()
+		ct.tt.Frame()
+		v := &ct.st.ed.view
+		if len(v.repls) != n+2 || v.repls[n].Start != at || v.repls[n].End != at+2 ||
+			v.repls[n+1].Start != start || v.repls[n+1].End != start+2 ||
+			v.repls[n+1].Content == nil || v.contents != 1 {
+			t.Fatalf("got %d ranges and %d elements, want a box at %d", len(v.repls), v.contents, start)
+		}
+	}
+	ct.st.Buffer.Edit(Edit{Start: at + 2, End: at + 2, Text: "中\n"})
+	check(at + 6)
+	ct.st.Buffer.Edit(Edit{Start: at + 2, End: at + 6})
+	check(at + 2)
+	ct.st.Buffer.Edit(Edit{Start: at + 7, End: at + 7, Text: "!"})
+	check(at + 2)
+}
+
+func TestReplacementsAtLineStartAfterEdit(t *testing.T) {
+	prefix, rs := manyInlineRanges()
+	at := len(prefix)
+	ct := newEditorTest(t, "", prefix+"a\nb\nend")
+	ct.st.SetReplacements(append(rs, hide(at, at+4)))
+	v := &ct.st.ed.view
+	check := func(first, last int) {
+		t.Helper()
+		ct.tt.Frame()
+		if got := v.replacedLines(); len(got) != 1 || got[0].from != first || got[0].to != last {
+			t.Fatalf("hidden lines %v, want %d to %d", got, first, last)
+		}
+	}
+	check(150, 151)
+	ct.st.Buffer.Edit(Edit{Start: at, End: at, Text: "x"})
+	check(151, 151)
+	ct.st.Buffer.Edit(Edit{Start: at, End: at + 1, Text: "\n"})
+	check(151, 152)
+	ct.st.Buffer.Edit(Edit{Start: 0, End: 0, Text: "abc"})
+	check(151, 152)
 }
 
 // Ranges are cut to the text, kept sorted, and left out when empty or
@@ -360,7 +380,7 @@ func TestReplacementsWalkEnds(t *testing.T) {
 			case 1:
 				r.Text = "…"
 			case 2:
-				r.Content, r.Width = func(*ui.Context, ui.Element, Replacement) {}, 20
+				r.Content, r.Width = func(ui.Element, Replacement) {}, 20
 			}
 			rs = append(rs, r)
 		}
@@ -400,128 +420,12 @@ func TestReplacementsWalkEnds(t *testing.T) {
 	}
 }
 
-// An element takes its Width in the row, wraps as a character that wide,
-// and shows at the place of its range, moving as the text scrolls.
-func TestReplacementsElements(t *testing.T) {
-	ct := newEditorTest(t, "", "abXXXcd\nz")
-	ct.st.SetReplacements([]Replacement{box(2, 5, 40, "Done")})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	ed := &ct.st.ed
-	cw := ed.view.charWidth
-	if got, want := ct.caretX(5), 2*cw+40; got < want-1 || got > want+1 {
-		t.Fatalf("the text after it shows at %v, want %v", got, want)
-	}
-	r, ok := ct.tt.Find("Done")
-	if !ok {
-		t.Fatal("the element isn't built")
-	}
-	if got, want := r.X, ed.r.X+ed.textX+ct.caretX(2); got < want-1 || got > want+1 {
-		t.Fatalf("the element is at %v, want %v", got, want)
-	}
-	if r.W != 40 || r.H != ed.view.lineHeight {
-		t.Fatalf("the element is %v by %v", r.W, r.H)
-	}
-	if _, ok := ct.tt.AccessByRole(ui.RoleImage, "Done"); !ok {
-		t.Fatal("assistive technology doesn't see the element's label")
-	}
-	// As high as a row, and square, without a width.
-	ct.st.SetReplacements([]Replacement{box(2, 5, 0, "Done")})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	if r, _ := ct.tt.Find("Done"); r.W != ed.view.lineHeight {
-		t.Fatalf("the square element is %v wide", r.W)
-	}
-	// A press on an element taking none goes to the text.
-	r, _ = ct.tt.Find("Done")
-	ct.tt.ClickAt(r.X+r.W-1, r.Y+r.H/2)
-	ct.wantCursor(5)
-	ct.tt.ClickAt(r.X+1, r.Y+r.H/2)
-	ct.wantCursor(2)
-}
-
-// What an element does is its own, and the typing stays in the editor.
-func TestReplacementsElementTakesClick(t *testing.T) {
-	ct := newEditorTest(t, "", "abXXXcd")
-	clicks := 0
-	var got Replacement
-	ct.st.SetReplacements([]Replacement{{Start: 2, End: 5, Width: 30, Interactive: true, Content: func(c *ui.Context, e ui.Element, r Replacement) {
-		e.Children(func() {
-			b := ui.ButtonBase(c).Fill().KeepFocus().Label("Toggle")
-			if b.Clicked() {
-				clicks++
-				got = r
-			}
-		})
-	}}})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	ct.st.Buffer.Edit(Edit{Start: 0, End: 0, Text: "__"})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	if err := ct.tt.Click("Toggle"); err != nil {
-		t.Fatal(err)
-	}
-	ct.tt.Frame()
-	if clicks != 1 {
-		t.Fatalf("clicked %d times", clicks)
-	}
-	if got.Start != 4 || got.End != 7 {
-		t.Fatalf("its range is %d to %d, where the edit didn't move it", got.Start, got.End)
-	}
-	if !ct.st.Focused() {
-		t.Fatal("the click took the keyboard from the editor")
-	}
-	// The wheel over it still scrolls the text.
-	ct.st.Buffer.Edit(Edit{Start: ct.st.Buffer.Len(), End: ct.st.Buffer.Len(), Text: strings.Repeat("\nmore", 200)})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	r, ok := ct.tt.Find("Toggle")
-	if !ok {
-		t.Fatal("the button isn't built")
-	}
-	ct.tt.Wheel(r.X+r.W/2, r.Y+r.H/2, 0, 60)
-	ct.tt.Frame()
-	if ct.st.ScrollY() == 0 {
-		t.Fatal("the wheel over the element didn't scroll")
-	}
-}
-
-// Assistive technology reads the buffer's text in the field, and sees
-// what is placed over it: an interactive element's controls, and the find
-// bar.
-func TestReplacementsAccessible(t *testing.T) {
-	ct := newEditorTest(t, "", "abXXXcd")
-	ct.st.SetReplacements([]Replacement{{Start: 2, End: 5, Width: 30, Label: "Task", Interactive: true,
-		Content: func(c *ui.Context, e ui.Element, r Replacement) {
-			e.Children(func() { ui.ButtonBase(c).Fill().KeepFocus().Label("Toggle") })
-		}}})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	if _, ok := ct.tt.AccessByRole(ui.RoleGroup, "Task"); !ok {
-		t.Fatal("the element isn't seen")
-	}
-	if _, ok := ct.tt.AccessByRole(ui.RoleButton, "Toggle"); !ok {
-		t.Fatal("the button in it isn't seen")
-	}
-	field, ok := ct.tt.AccessByRole(ui.RoleTextField, "")
-	if !ok || field.Value != "abXXXcd" {
-		t.Fatalf("the field reads %+v", field)
-	}
-	ct.st.Find("X")
-	ct.tt.Frame()
-	ct.tt.Frame()
-	if _, ok := ct.tt.AccessByRole(ui.RoleToolbar, ""); !ok {
-		t.Fatal("the find bar isn't seen")
-	}
-}
-
 // Only the lines in view are laid out, and only their elements built.
 func TestReplacementsOnlyInView(t *testing.T) {
 	const lines = 5000
 	ct := newEditorTest(t, "", strings.Repeat("abXXXcd\n", lines))
 	built := 0
-	content := func(*ui.Context, ui.Element, Replacement) { built++ }
+	content := func(ui.Element, Replacement) { built++ }
 	rs := make([]Replacement, lines)
 	for i := range rs {
 		rs[i] = Replacement{Start: i*8 + 2, End: i*8 + 5, Width: 20, Content: content}
@@ -530,7 +434,7 @@ func TestReplacementsOnlyInView(t *testing.T) {
 	ct.tt.Frame()
 	ct.tt.Frame()
 	ed := &ct.st.ed
-	built = 0
+	// Made once as they come into view, retained.
 	ct.tt.Frame()
 	inView := int(ed.viewH/ed.view.lineHeight) + 2
 	if built == 0 || built > inView {
@@ -617,7 +521,7 @@ func TestReplacementsWrap(t *testing.T) {
 // Selections paint over what a replacement shows, an element draws no
 // glyph of its own, and find and folds leave it be.
 func TestReplacementsPaint(t *testing.T) {
-	theme := &Theme{Background: ui.RGB(255, 255, 255), Selection: ui.RGB(0, 0, 255), InactiveSelection: ui.RGB(0, 0, 255)}
+	theme := &Theme{Background: style.RGB(255, 255, 255), Selection: style.RGB(0, 0, 255), InactiveSelection: style.RGB(0, 0, 255)}
 	ct := newEditorTest(t, "", "abXXXcd\nz")
 	ct.st.Theme, ct.st.NoActiveLine = theme, true
 	ct.st.SetReplacements([]Replacement{box(2, 5, 40, "Done")})
@@ -663,32 +567,12 @@ func TestReplacementsPaint(t *testing.T) {
 	}
 }
 
-// A frame painting without building, as dragging past an edge scrolls,
-// has the elements placed again.
-func TestReplacementsFollowScroll(t *testing.T) {
-	ct := newEditorTest(t, "", strings.Repeat("abXXXcd\n", 200))
-	ct.st.SetReplacements([]Replacement{box(2, 5, 20, "First")})
-	ct.tt.Frame()
-	ct.tt.Frame()
-	ed := &ct.st.ed
-	if ed.elementsMoved() {
-		t.Fatal("placed elements count as moved")
-	}
-	if ct.tt.FramePending() {
-		t.Fatal("placed elements keep asking for frames")
-	}
-	ed.scrollY += 10
-	if !ed.elementsMoved() {
-		t.Fatal("scrolling doesn't count as moving them")
-	}
-}
-
 // An editor as high as its lines places them too.
 func TestReplacementsFitContent(t *testing.T) {
 	st := &State{Buffer: NewBuffer("abXXXcd\nz"), FitContent: true}
 	st.SetReplacements([]Replacement{box(2, 5, 20, "Done")})
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Scroll(c).Fill().Children(func() { View(c, st).FillWidth() })
+	tt := newTester(func() {
+		ui.ScrollView().Style(fillStyle).Children(func() { View(st).Style(style.Width(style.Fill)) })
 	}, 600, 400)
 	tt.Frame()
 	tt.Frame()

@@ -5,10 +5,27 @@ import (
 	"strings"
 )
 
+// runRetried runs a command from outside the editor's input, as a menu
+// item or the app does, as retry runs the input's.
+func (ed *editor) runRetried(cmd Command) bool {
+	return ed.retry(func() bool { return ed.run(cmd) })
+}
+
 // run runs a command, and reports whether it did something.
 func (ed *editor) run(cmd Command) bool {
+	if !ed.o.folding && ed.o.diffSide == 0 {
+		// NoFolding: nothing new folds, what is folded can still unfold.
+		switch cmd {
+		case Fold, FoldAll, FoldRecursive, FoldSelection,
+			FoldLevel1, FoldLevel2, FoldLevel3, FoldLevel4, FoldLevel5, FoldLevel6, FoldLevel7, FoldLevel8, FoldLevel9:
+			return false
+		}
+	}
 	r := &ed.view.text
 	extra := ed.wordChars()
+	if step, ok := commandSteps[cmd]; ok {
+		defer ed.naming(step)()
+	}
 	switch cmd {
 	case MoveLeft, SelectLeft:
 		return ed.move(cmd == SelectLeft, func(s sel) int {
@@ -137,7 +154,7 @@ func (ed *editor) run(cmd Command) bool {
 			ed.selRedo = append(ed.selRedo, slices.Clone(ed.sels))
 			ed.sels = mergeSels(ed.clampSels(ed.selUndo[n-1]))
 			ed.selUndo = ed.selUndo[:n-1]
-			ed.reveal = revealFit
+			ed.reveal, ed.keepScrollX = revealFit, false
 			return true
 		}
 		return false
@@ -146,7 +163,7 @@ func (ed *editor) run(cmd Command) bool {
 			ed.selUndo = append(ed.selUndo, slices.Clone(ed.sels))
 			ed.sels = mergeSels(ed.clampSels(ed.selRedo[n-1]))
 			ed.selRedo = ed.selRedo[:n-1]
-			ed.reveal = revealFit
+			ed.reveal, ed.keepScrollX = revealFit, false
 			return true
 		}
 		return false
@@ -196,7 +213,7 @@ func (ed *editor) run(cmd Command) bool {
 		ed.copy(cmd == Cut)
 		return true
 	case Paste:
-		ed.paste(ed.services.ReadClipboard(), true)
+		ed.paste(ed.readClipboard(), true)
 		return true
 	case Backspace:
 		return ed.backspace()
@@ -234,7 +251,7 @@ func (ed *editor) run(cmd Command) bool {
 			}
 			cut = append(cut, r.Slice(s.head, end))
 		}
-		ed.services.WriteClipboard(strings.Join(cut, "\n"))
+		ed.writeClipboard(strings.Join(cut, "\n"))
 		return ed.deleteMove(func(s sel) int {
 			end := r.LineEnd(r.LineOf(s.head))
 			if end == s.head {
@@ -247,6 +264,9 @@ func (ed *editor) run(cmd Command) bool {
 	case Newline:
 		if ed.completing() {
 			return ed.acceptCompletion()
+		}
+		if ed.markdownNewline() {
+			return true
 		}
 		return ed.newline()
 	case NewlineAbove, NewlineBelow:
@@ -309,10 +329,7 @@ func (ed *editor) run(cmd Command) bool {
 	case Unfold:
 		return ed.unfoldAt(ed.primary().head, false)
 	case ToggleFold:
-		if !ed.unfoldAt(ed.primary().head, false) {
-			return ed.foldAt(ed.primary().head)
-		}
-		return true
+		return ed.unfoldAt(ed.primary().head, false) || ed.run(Fold)
 	case FoldAll:
 		return ed.foldLevel(0)
 	case UnfoldAll:
@@ -345,6 +362,11 @@ func (ed *editor) run(cmd Command) bool {
 			ed.find.query = t
 			ed.find.stale = true
 			ed.needsBuild = true
+			if m := ed.find.master; m != nil {
+				// The old side of a split diff: the one search's query.
+				m.query, m.stale = t, true
+				ed.find.peerEd.update()
+			}
 		}
 		return true
 	case FindInSelection:
@@ -414,7 +436,7 @@ func (ed *editor) move(extend bool, fn func(sel) int) bool {
 // as moving the carets does, and closes the completions.
 func (ed *editor) endGroup() {
 	if b := ed.buf(); b != nil {
-		b.endGroup()
+		b.EndGroup()
 	}
 	ed.complete.close()
 }

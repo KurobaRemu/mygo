@@ -187,6 +187,13 @@ func TestDrawsAsTheCPURenderer(t *testing.T) {
 		}
 		gputest.Compare(t, "metal-translated"+[]string{"", "-between-pixels"}[i], pix, s.Width*4, s)
 	}
+	for i, s := range gputest.ScaledGlyphsScenes() {
+		pix, err := r.renderOffscreen(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gputest.Compare(t, fmt.Sprintf("metal-scaled-glyphs-%d", i), pix, s.Width*4, s)
+	}
 	for range 2 {
 		s = gputest.MaskedClipScene()
 		pix, err := r.renderOffscreen(s)
@@ -624,12 +631,12 @@ func TestRingSplitDrawsTheSamePixels(t *testing.T) {
 		for _, c := range gputest.RingCases() {
 			r.b.NoRingSplit = false
 			split := renderRaw(t, r, c.Scene, wide)
-			instances := len(r.b.Instances)
+			shaded := ringShaded(&r.b)
 			r.b.NoRingSplit = true
 			whole := renderRaw(t, r, c.Scene, wide)
-			// Split, a ring is more pieces, or none where it shows nothing.
-			if c.Split && instances == len(r.b.Instances) {
-				t.Errorf("%s wide=%v: the split drew %d instances, as whole", c.Name, wide, instances)
+			// Split, a ring leaves fewer pixels to shade.
+			if c.Split && shaded >= ringShaded(&r.b) {
+				t.Errorf("%s wide=%v: the split shades %d px, whole %d", c.Name, wide, shaded, ringShaded(&r.b))
 			}
 			if d := differing(split, whole); d != 0 {
 				t.Errorf("%s wide=%v: %d bytes differ between split and whole", c.Name, wide, d)
@@ -640,6 +647,20 @@ func TestRingSplitDrawsTheSamePixels(t *testing.T) {
 		}
 	}
 	r.b.NoRingSplit = false
+}
+
+// ringShaded returns the area, in pixels, of the scissor rectangles of the
+// border-only fills with a solid color that b built, once for each.
+func ringShaded(b *gpu.Builder) (area int64) {
+	for _, bt := range b.Batches {
+		sc := bt.Scissor
+		for _, in := range b.Instances[bt.Start : bt.Start+bt.Count] {
+			if in.Params[0] == 0 && in.Params[2] == 0 && in.Color[3] == 0 && scene.HasBorder(in.UV) && !sc.Empty() {
+				area += int64(sc.Right-sc.Left) * int64(sc.Bottom-sc.Top)
+			}
+		}
+	}
+	return area
 }
 
 // TestOpaqueCoreDrawsTheSamePixels draws fills as opaque cores, drawn without
@@ -829,6 +850,47 @@ func TestSplitsDrawTheSamePixels(t *testing.T) {
 		t.Error("nothing was split")
 	}
 	r.b.NoRingSplit, r.b.NoShadowSplit = false, false
+}
+
+// TestSharedClipsDrawTheSamePixels draws every identity case, and the
+// cards of nested clips of #3404, with what the shader cuts by its clip
+// alone within the frame's scissor rectangle (gpu.Builder.NoShareClips)
+// and within its clip's, in BGRA8 and float16, and requires the same
+// bytes.
+func TestSharedClipsDrawTheSamePixels(t *testing.T) {
+	r, err := newRenderer()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer r.Release()
+	defer func() { r.b.NoShareClips = false }()
+	cases := identityCases()
+	for _, c := range gputest.NestedClipsCases() {
+		cases = append(cases, gputest.CullCase{Name: c.Name, Scene: c.Scene},
+			gputest.CullCase{Name: c.Name + " (transformed scene)", Scene: gputest.Transformed(c.Scene)},
+			gputest.CullCase{Name: c.Name + " (continuous)", Scene: gputest.Continuously(c.Scene)})
+	}
+	fewer := 0
+	for _, wide := range []bool{false, true} {
+		if wide && !r.SetWide(true) {
+			t.Log("no wide target:", r.wideErr)
+			continue
+		}
+		for _, c := range cases {
+			r.b.NoShareClips = false
+			shared := renderRaw(t, r, c.Scene, wide)
+			n := len(r.b.Batches)
+			r.b.NoShareClips = true
+			kept := renderRaw(t, r, c.Scene, wide)
+			fewer += len(r.b.Batches) - n
+			if d := differing(shared, kept); d != 0 {
+				t.Errorf("%s wide=%v: %d bytes differ between the frame's scissor rectangle and the clips'", c.Name, wide, d)
+			}
+		}
+	}
+	if fewer <= 0 {
+		t.Errorf("sharing the frame's scissor rectangle saved %d batches", fewer)
+	}
 }
 
 // TestCornerSplitDrawsTheSamePixels draws every identity case, and each
@@ -1511,4 +1573,27 @@ func TestGPUSourceFallsBackToPixels(t *testing.T) {
 	if r, b := center(); r < 200 || b > 50 {
 		t.Fatalf("the pixels draw red %d blue %d, not red", r, b)
 	}
+}
+
+// TestImageLargerThanTextures draws an image taller than the device's
+// textures can be, which Metal aborted the process on (#3343), and one
+// taller than a limit lowered as the image changes.
+func TestImageLargerThanTextures(t *testing.T) {
+	r, err := newRenderer()
+	if err != nil {
+		unavailable(t, err)
+	}
+	defer r.Release()
+	render := func(s *scene.Scene) []byte {
+		pix, err := r.renderOffscreen(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pix
+	}
+	gputest.LargeImage(t, r.maxTexture+2, render)
+	limit := r.maxTexture
+	defer func() { r.maxTexture = limit }()
+	r.maxTexture = 16
+	gputest.LargeImage(t, 64, render)
 }

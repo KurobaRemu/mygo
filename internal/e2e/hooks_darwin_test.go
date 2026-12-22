@@ -203,7 +203,7 @@ func fullScreenHidesToolbar(w *mygo.Window) (hides bool, supported bool) {
 }
 
 func trafficLights(w *mygo.Window) (x, y float64, supported bool) {
-	mygo.RunOnMain(func() { x, y = darwin.TestTrafficLights(w.NativeHandle()) })
+	mygo.RunOnMain(func() { x, y = darwin.TestWindowButtonPosition(w.NativeHandle(), 0) })
 	return x, y, true
 }
 
@@ -418,6 +418,13 @@ func throttlingOff(w *mygo.Window, webView bool) (off bool, settings int) {
 	return off, settings
 }
 
+// highRefreshRate reports whether the page of w, or with webView 0 or more
+// of its web view of that index, has WebKit's 60 FPS preference disabled.
+func highRefreshRate(w *mygo.Window, webView int) (enabled, supported bool) {
+	mygo.RunOnMain(func() { enabled, supported = darwin.TestHighRefreshRate(w.NativeHandle(), webView) })
+	return enabled, supported
+}
+
 // mockCapture gives a window's page WebKit's mock camera and microphone.
 func mockCapture(w *mygo.Window) (ok bool) {
 	mygo.RunOnMain(func() { ok = darwin.TestMockCaptureDevices(w.NativeHandle()) })
@@ -539,3 +546,15 @@ func requireForeground(_ *testing.T, w *mygo.Window) { w.Focus() }
 // Only X servers keep a keyboard's state for the tests after a test: see
 // left_behind_linux_test.go.
 func keyboardState() (state string, restore func()) { return "", func() {} }
+
+// shownOnScreen returns at once: AppKit shows a window as it orders it in,
+// and clicks reach it before its first frame.
+func shownOnScreen(*testing.T, *mygo.Window) {}
+
+// pointerOnContent moves nothing here: tests that open something under
+// the pointer leave it where it is.
+func pointerOnContent(*mygo.Window, float64, float64) {}
+
+// accessCan reports whether assistive technology can do an action: on
+// macOS, all the tests do.
+func accessCan(string) bool { return true }

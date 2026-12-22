@@ -4,6 +4,7 @@ package web
 
 import (
 	"errors"
+	"image"
 	"io/fs"
 	"os"
 	"path"
@@ -14,6 +15,87 @@ import (
 
 	"github.com/egoist/mygo/internal/platform"
 )
+
+type fullscreenTestHandler struct{ platform.WindowHandler }
+
+func (fullscreenTestHandler) EnteredFullScreen() {}
+func (fullscreenTestHandler) LeftFullScreen()    {}
+
+func TestFullscreenWithoutEval(t *testing.T) {
+	// A page's content security policy can forbid new Function even for
+	// an empty body. Record the attempt without logging inside the JS
+	// callback (go test -v writes synchronously via fsCall, which would
+	// deadlock inside a synchronous syscall/js callback).
+	g := js.Global()
+	fn := g.Get("Function")
+	constructed := false
+	eval := js.FuncOf(func(js.Value, []js.Value) any {
+		constructed = true
+		return fn.Get("prototype")
+	})
+	defer eval.Release()
+	g.Set("Function", g.Get("Proxy").New(fn, map[string]any{"construct": eval, "apply": eval}))
+	defer g.Set("Function", fn)
+
+	var handler js.Value
+	catch := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		handler = args[0]
+		return nil
+	})
+	defer catch.Release()
+	promise := js.FuncOf(func(js.Value, []js.Value) any {
+		return map[string]any{"catch": catch}
+	})
+	defer promise.Release()
+
+	checkHandler := func(name string) {
+		t.Helper()
+		if constructed {
+			t.Errorf("%s: constructed a function from a string", name)
+			constructed = false
+		}
+		if handler.Type() != js.TypeFunction || !handler.Invoke("denied").IsUndefined() {
+			t.Errorf("%s: expected a no-op rejection handler", name)
+		}
+		handler = js.Undefined()
+	}
+
+	el := js.ValueOf(map[string]any{"requestFullscreen": promise})
+	w := window{h: fullscreenTestHandler{}, el: el}
+	w.SetFullScreen(true)
+	checkHandler("requestFullscreen")
+
+	if g.Get("document").IsUndefined() {
+		g.Set("document", map[string]any{"fullscreenElement": el, "exitFullscreen": promise})
+		defer g.Delete("document")
+		w.SetFullScreen(false)
+		checkHandler("exitFullscreen")
+	}
+
+	if nav := g.Get("navigator"); !nav.IsUndefined() {
+		obj := g.Get("Object")
+		origDesc := obj.Call("getOwnPropertyDescriptor", nav, "clipboard")
+		obj.Call("defineProperty", nav, "clipboard", map[string]any{
+			"value":        map[string]any{"writeText": promise},
+			"configurable": true,
+		})
+		defer func() {
+			if origDesc.IsUndefined() {
+				nav.Delete("clipboard")
+			} else {
+				obj.Call("defineProperty", nav, "clipboard", origDesc)
+			}
+		}()
+		clipboard{b: &Backend{}}.WriteText("hello")
+		checkHandler("clipboard.writeText")
+	}
+
+	// A real rejected promise settles cleanly without an unhandled rejection.
+	ignoreRejection(g.Get("Promise").Call("reject", "denied"))
+	if constructed {
+		t.Error("ignoreRejection: constructed a function from a string")
+	}
+}
 
 func TestKeyOf(t *testing.T) {
 	for _, tc := range []struct {
@@ -208,6 +290,56 @@ func TestDevice(t *testing.T) {
 	}
 }
 
+func TestCoalescedPointerEvents(t *testing.T) {
+	makeSample := func(time float64) js.Value {
+		e := js.Global().Get("Object").New()
+		e.Set("timeStamp", time)
+		return e
+	}
+	samples := js.Global().Get("Array").New()
+	samples.Call("push", makeSample(10.25), makeSample(10.5), makeSample(10.75))
+	getSamples := js.FuncOf(func(js.Value, []js.Value) any { return samples })
+	defer getSamples.Release()
+	e := js.Global().Get("Object").New()
+	e.Set("getCoalescedEvents", getSamples)
+
+	got := coalescedPointerEvents(e)
+	if !got.Truthy() || got.Length() != 3 {
+		t.Fatalf("coalesced events = %v, want 3 samples", got)
+	}
+	for i, want := range []float64{10.25, 10.5, 10.75} {
+		if time := got.Index(i).Get("timeStamp").Float(); time != want {
+			t.Errorf("coalesced sample %d time = %v, want %v", i, time, want)
+		}
+	}
+	if got := coalescedPointerEvents(js.Global().Get("Object").New()); got.Truthy() {
+		t.Errorf("event without coalesced samples returned %v", got)
+	}
+}
+
+func TestPointerSample(t *testing.T) {
+	for _, tc := range []struct {
+		props map[string]any
+		want  platform.SurfaceEvent
+	}{
+		{map[string]any{"pointerType": "pen", "pressure": 0.75, "timeStamp": 10.25, "tiltX": -20, "tiltY": 15, "twist": 90},
+			platform.SurfaceEvent{Kind: platform.PointerMove, Pointer: platform.PointerPen, Pressure: 0.75, Time: 10.25, TiltX: -20, TiltY: 15, Twist: 90}},
+		{map[string]any{"pointerType": "mouse", "pressure": 0.5, "timeStamp": 11.5},
+			platform.SurfaceEvent{Kind: platform.PointerMove, Pointer: platform.PointerMouse, Pressure: 0.5, Time: 11.5}},
+		{map[string]any{}, platform.SurfaceEvent{Kind: platform.PointerMove}},
+	} {
+		e := js.Global().Get("Object").New()
+		for key, value := range tc.props {
+			e.Set(key, value)
+		}
+		got := pointerSample(platform.PointerMove, e)
+		if got.Kind != tc.want.Kind || got.Pointer != tc.want.Pointer || got.Pressure != tc.want.Pressure ||
+			got.Time != tc.want.Time || got.TiltX != tc.want.TiltX || got.TiltY != tc.want.TiltY || got.Twist != tc.want.Twist {
+			t.Errorf("pointer sample = %+v, want %+v", got, tc.want)
+		}
+	}
+}
+
 func TestContact(t *testing.T) {
 	// A PointerEvent's width and height, in CSS pixels: 1 by 1 where the
 	// browser does not tell the contact, as for a mouse, and an event of a
@@ -374,6 +506,65 @@ func TestWheelPreventDefault(t *testing.T) {
 	}
 }
 
+// Shift+Insert pastes as Ctrl+V does: the content gets no key, and the
+// browser goes on to its paste event, which brings the clipboard's text
+// (surface.paste). Ctrl+Insert and Shift+Delete go to the content, which
+// copies and cuts, as other keys with a name do.
+func TestCUAClipboardKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		key         string
+		shift, ctrl bool
+		capture     bool
+		wantKey     platform.Key
+		wantPrevent bool
+	}{
+		{name: "Shift+Insert", key: "Insert", shift: true},
+		{name: "Ctrl+V", key: "v", ctrl: true},
+		{name: "Shift+Insert with keys captured", key: "Insert", shift: true, capture: true, wantKey: platform.KeyInsert, wantPrevent: true},
+		{name: "Ctrl+Insert", key: "Insert", ctrl: true, wantKey: platform.KeyInsert, wantPrevent: true},
+		{name: "Shift+Delete", key: "Delete", shift: true, wantKey: platform.KeyDelete, wantPrevent: true},
+		{name: "Insert", key: "Insert", wantKey: platform.KeyInsert, wantPrevent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &wheelTestHandler{take: true}
+			s := &surface{w: &window{b: &Backend{}, h: h}, capture: tc.capture}
+			prevented := false
+			preventFn := js.FuncOf(func(js.Value, []js.Value) any {
+				prevented = true
+				return nil
+			})
+			defer preventFn.Release()
+			code := tc.key
+			if code == "v" {
+				code = "KeyV"
+			}
+			e := js.Global().Get("Object").New()
+			e.Set("key", tc.key)
+			e.Set("code", code)
+			e.Set("shiftKey", tc.shift)
+			e.Set("ctrlKey", tc.ctrl)
+			e.Set("altKey", false)
+			e.Set("metaKey", false)
+			e.Set("isComposing", false)
+			e.Set("keyCode", 0)
+			e.Set("repeat", false)
+			e.Set("preventDefault", preventFn)
+			s.key(e, true)
+			got := platform.KeyUnknown
+			if h.called && h.event.Kind == platform.KeyPressed {
+				got = h.event.Key
+			}
+			if got != tc.wantKey {
+				t.Errorf("the content got key %v, want %v", got, tc.wantKey)
+			}
+			if prevented != tc.wantPrevent {
+				t.Errorf("preventDefault = %v, want %v", prevented, tc.wantPrevent)
+			}
+		})
+	}
+}
+
 // The backend of a browser says so, and answers the check an app makes with
 // errors.Is to find out whether a call it can live without is worth making.
 func TestErrorsAreUnsupported(t *testing.T) {
@@ -387,5 +578,114 @@ func TestErrorsAreUnsupported(t *testing.T) {
 	}
 	if want := "mygo: browsers do not support this"; got.Error() != want {
 		t.Errorf("Error() = %q, want %q", got.Error(), want)
+	}
+}
+
+// TestInputMode checks the textarea's inputmode, which chooses a phone's
+// The textarea asks the browser to fill in what the focused input holds,
+// as a one-time code from a message, and nothing while none takes text.
+func TestAutocomplete(t *testing.T) {
+	for _, tc := range []struct {
+		state platform.TextInputState
+		want  string
+	}{
+		{platform.TextInputState{}, "off"},
+		{platform.TextInputState{Traits: platform.TextTraits{Autofill: platform.AutofillOneTimeCode}}, "off"},
+		{platform.TextInputState{Active: true}, "off"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Autofill: platform.AutofillOneTimeCode}}, "one-time-code"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Autofill: platform.AutofillPassword}}, "current-password"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Autofill: platform.AutofillCreditCard}}, "cc-number"},
+	} {
+		if got := autocomplete(tc.state); got != tc.want {
+			t.Errorf("autocomplete(%+v) = %q, want %q", tc.state, got, tc.want)
+		}
+	}
+}
+
+// on-screen keyboard: none while nothing takes text, and the layout the
+// input asks for, as digits for a time field's hours.
+func TestInputMode(t *testing.T) {
+	for _, tc := range []struct {
+		state platform.TextInputState
+		want  string
+	}{
+		{platform.TextInputState{}, "none"},
+		{platform.TextInputState{Traits: platform.TextTraits{Keyboard: platform.KeyboardNumber}}, "none"},
+		{platform.TextInputState{Active: true}, "text"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardNumber}}, "numeric"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardDecimal}}, "decimal"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardPhone}}, "tel"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardEmail}}, "email"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardURL}}, "url"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardSearch}}, "search"},
+		{platform.TextInputState{Active: true, Traits: platform.TextTraits{Keyboard: platform.KeyboardASCII}}, "text"},
+	} {
+		if got := inputMode(tc.state); got != tc.want {
+			t.Errorf("inputMode(%+v) = %q, want %q", tc.state, got, tc.want)
+		}
+	}
+}
+
+// toStraightRGBA converts the pixels of a rectangle of a premultiplied
+// BGRA frame, and of the rectangle only, for PresentDamage.
+func TestToStraightRGBA(t *testing.T) {
+	const w, h = 4, 3
+	pix := make([]byte, 4*w*h)
+	for i := range w * h {
+		// B, G, R, A: pixel i is blue i, green 0x20, red 0x40, and
+		// half transparent from the third on.
+		a := byte(255)
+		if i >= 2 {
+			a = 128
+		}
+		pix[4*i], pix[4*i+1], pix[4*i+2], pix[4*i+3] = byte(i), 0x20, 0x40, a
+	}
+	r := image.Rect(1, 1, 3, 3) // pixels 5, 6, 9, 10
+	dst := make([]byte, 4*r.Dx()*r.Dy())
+	toStraightRGBA(dst, pix, 4*w, r)
+	for k, i := range []int{5, 6, 9, 10} {
+		want := []byte{unpremul(0x40, 128), unpremul(0x20, 128), unpremul(byte(i), 128), 128}
+		if got := dst[4*k : 4*k+4]; !slices.Equal(got, want) {
+			t.Errorf("pixel %d: got %v, want %v", i, got, want)
+		}
+	}
+	// Opaque pixels keep their values.
+	toStraightRGBA(dst[:8], pix, 4*w, image.Rect(0, 0, 2, 1))
+	if want := []byte{0x40, 0x20, 0, 255, 0x40, 0x20, 1, 255}; !slices.Equal(dst[:8], want) {
+		t.Errorf("opaque: got %v, want %v", dst[:8], want)
+	}
+}
+
+// TestMainBeforeInit checks that before Init only the goroutine main runs
+// on, which initializes packages, passes for the main thread: a test runs
+// on another (#3678).
+func TestMainBeforeInit(t *testing.T) {
+	if New().IsMainThread() {
+		t.Error("a goroutine other than main passes for the main thread before Init")
+	}
+}
+
+// A window showing takes away the spinner of mygo build's page
+// (#mygo-loading), which it would cover still turning, and which screen
+// readers would read as loading for as long as the app runs.
+func TestShowDropsLoading(t *testing.T) {
+	g := js.Global()
+	doc := g.Get("document")
+	defer g.Set("document", doc)
+	removed := 0
+	remove := js.FuncOf(func(js.Value, []js.Value) any { removed++; return nil })
+	defer remove.Release()
+	byID := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		if args[0].String() == "mygo-loading" && removed == 0 {
+			return map[string]any{"remove": remove}
+		}
+		return nil
+	})
+	defer byID.Release()
+	g.Set("document", map[string]any{"getElementById": byID})
+	dropLoading()
+	dropLoading()
+	if removed != 1 {
+		t.Errorf("the spinner was removed %d times, want once", removed)
 	}
 }

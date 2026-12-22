@@ -35,8 +35,8 @@
 // The rest of the package covers the desktop, for windows of both kinds: App
 // (the lifecycle, deep links, file associations, the Dock), Window and its
 // Page, NewMenu and NewTray, Dialog, NewNotification, Clipboard, Shell,
-// Screen, Theme, Power, GlobalShortcut, Protocol (custom URL schemes served
-// by an http.Handler) and Updater. The guides in the repository's docs
+// Screen, Theme, Power, GlobalShortcut and Updater. Package protocol serves
+// custom URL schemes with net/http handlers. The guides in the repository's docs
 // directory show how they fit together.
 //
 // # Threading
@@ -61,13 +61,13 @@ package mygo
 
 import (
 	"runtime"
-	"sync"
 
+	"github.com/egoist/mygo/internal/appbackend"
 	"github.com/egoist/mygo/internal/platform"
 )
 
 // Version is the MyGo version.
-const Version = "0.10.0"
+const Version = "1.0.0-beta.14"
 
 func init() {
 	// Cocoa, GTK and Win32 all require the UI to live on the thread that
@@ -75,13 +75,9 @@ func init() {
 	runtime.LockOSThread()
 }
 
-var (
-	backendOnce sync.Once
-	theBackend  platform.Backend
-)
-
-// backend returns the platform backend, creating it on first use.
+// backend returns the platform backend, creating it on first use, unless
+// package apptest made it the fake one before (appbackend).
 func backend() platform.Backend {
-	backendOnce.Do(func() { theBackend = newBackend() })
-	return theBackend
+	appbackend.Once.Do(func() { appbackend.Backend = newBackend() })
+	return appbackend.Backend
 }

@@ -219,68 +219,16 @@ func init() {
 
 // The window's state.
 var (
-	text      = strings.Repeat("The quick brown fox jumps over the lazy dog. ", 40)
-	list      ui.ListState
-	offset    ui.Point
-	mode      string
 	window    *mygo.Window
 	nsWindow  uintptr
 	surface   uintptr
 	errResult error
 )
 
-func view(c *ui.Context) {
-	switch mode {
-	case "type":
-		ui.Column(c).Fill().Padding(16).Children(func() {
-			ui.TextArea(c, &text).AutoFocus().Grow(1)
-		})
-	case "scroll":
-		ui.List(c, &list, 1_000_000, func(i int) {
-			ui.Row(c).Height(float32(28 + i%3*8)).Gap(8).Padding(4).Children(func() {
-				ui.Textf(c, "Row %d", i).Grow(1)
-				ui.Text(c, "detail").TextColor(c.Theme().TextMuted)
-			})
-		}).Grow(1)
-	case "anim":
-		ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
-			// A box crossing the window every second, a frame each refresh.
-			x := float32(p.Now().UnixNano()%1e9) / 1e9 * (r.W - 80)
-			p.Fill(ui.Rect{X: r.X + x, Y: r.Y + 100, W: 80, H: 80}, c.Theme().Accent, 8)
-			p.AnimationFrame()
-		})
-	case "heavy":
-		ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
-			// The same with large boxes casting wide shadows, which keep
-			// the GPU busy several milliseconds a frame.
-			t := float32(p.Now().UnixNano()%1e9) / 1e9
-			for i := range boxes {
-				x := float32(i%20)*36 + t*80
-				y := float32(i/20)*50 + 20
-				p.Shadow(ui.Rect{X: r.X + x, Y: r.Y + y, W: 160, H: 120}, 16, 0, 8, 48, 0, ui.RGBA(0, 0, 0, 0.3))
-				p.Fill(ui.Rect{X: r.X + x, Y: r.Y + y, W: 160, H: 120}, c.Theme().Accent, 16)
-			}
-			p.AnimationFrame()
-		})
-	case "drag":
-		ui.Box(c).Fill().Children(func() {
-			ui.Column(c).Fill().Children(func() {
-				for i := range 30 {
-					ui.Textf(c, "Row %d of the content under the box", i)
-				}
-			})
-			ui.Box(c).Absolute().Width(80).Height(80).Background(c.Theme().Accent).Draggable(&offset, ui.DraggableOptions{})
-		})
-	}
-}
-
-// boxes is how many boxes heavy draws.
-var boxes int
-
-func measure(m string, events, warmup, x, y, n int) error {
-	boxes = n
+func measure(m string, events, warmup, x, y, n, strokes int, glass bool) error {
+	boxes, inkStrokes, onGlass = n, strokes, glass
 	switch m {
-	case "type", "scroll", "drag", "anim", "heavy":
+	case "type", "scroll", "drag", "anim", "heavy", "ink":
 	default:
 		return fmt.Errorf("unknown mode %q", m)
 	}
@@ -430,11 +378,36 @@ func run(events, warmup int) error {
 		measuring = true
 		mu.Unlock()
 		time.Sleep(time.Duration(float64(events) / refresh * float64(time.Second)))
+	case "ink":
+		// Draws sweeping strokes across the 512² tiled dry strokes, lifting
+		// every 60 samples so both wet Repaint and pen-up tile commits run.
+		stroke := 0
+		for n < warmup+events {
+			y0 := 60 + float64((stroke*53)%480)
+			x := 60.0
+			y := y0
+			mygo.RunOnMain(func() { sendMouse(1, x, y) })
+			time.Sleep(50 * time.Millisecond)
+			for i := range 60 {
+				if !next() {
+					break
+				}
+				x += 10
+				y = y0 + math.Sin(float64(i)*0.2)*28
+				px, py := x, y
+				inject(func() { sendMouse(6, px, py) })
+				time.Sleep(between(4, 12))
+			}
+			mygo.RunOnMain(func() { sendMouse(2, x, y) })
+			stroke++
+			time.Sleep(150 * time.Millisecond)
+		}
 	case "drag":
 		for n < warmup+events {
 			var x, y float64
 			mygo.RunOnMain(func() {
-				x, y = 40+float64(offset.X), 40+float64(offset.Y)
+				o := offset.Peek()
+				x, y = 40+float64(o.X), 40+float64(o.Y)
 				sendMouse(1, x, y) // NSEventTypeLeftMouseDown
 			})
 			time.Sleep(50 * time.Millisecond)

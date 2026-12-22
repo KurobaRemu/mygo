@@ -46,7 +46,7 @@ Tablet         Tablet                                Android     emulator   shut
 
 Go 代码的改动大约两秒生效：宿主的 Swift 保持已编译状态，iOS 上把新的可执行文件放进已安装的应用，Android 上不经 Gradle 就把新的库传给可调试的应用。宿主、插件、资源或配置的改动则会重新构建并安装整个应用。
 
-Go 无法替换正在运行的程序中的代码，所以每次改动都会重启应用，而应用会回到原来的位置。滚动位置、`ui.Router` 所在的页面，以及控件用 `ui.Local` 保存的内容会自动恢复。一行代码就能恢复应用自己的值，包括未导出的字段，不需要在类型上加标签或方法：
+Go 无法替换正在运行的程序中的代码，所以每次改动都会重启应用，而应用会回到原来的位置。滚动位置和 `ui.Router` 所在的页面会自动恢复。一行代码就能恢复应用自己的值，包括其信号的值和未导出的字段，不需要在类型上加标签或方法：
 
 ```go
 a := &app{tab: 0}
@@ -78,11 +78,13 @@ mygo.KeepState(a)
 - **辅助功能**：VoiceOver 和 TalkBack 能朗读原生 UI 的元素并对它们操作。
 - **Android 的返回**会弹出最后推入的窗口、在网页中后退、关闭原生 UI 中 Escape 会关闭的东西、在 `ui.Router` 中后退，否则让应用在后台继续运行。系统会提前知道这些，以支持预测性返回：`ui.Router` 的页面跟随手势移动，没有可返回的内容时，系统显示应用离开的动画。
 - **生命周期**：应用从不自己退出。进入后台是电源事件 `"suspend"`（`Power.OnSuspend`），回到前台是 `"resume"` 和 `App.OnActivate`。两者之间帧会停止。系统可能在后台结束应用：`App.OnSaveState` 保存恢复所需的内容，下次启动时可以在 `App.RestoredState` 中找到。
+- **文件关联**（`fileAssociations`）让“文件”应用为这些文件列出此应用，它们会传给 `App.OnOpenFile`：在 iOS 上是文件所在的位置，在 Android 上是应用缓存中的副本。在 Android 上，应用还会成为这些 MIME 类型的分享面板目标。
 - **内存**：系统内存不足时会调用 `App.OnMemoryWarning`。原生 UI 这时会释放渲染器的纹理和文本缓存，下一帧再重新创建。
 - **深度链接**（`urlSchemes`）通过 `App.OnOpenURL` 打开应用。
 - **对话框**：消息框是系统的警告框；`Dialog.Open` 显示系统的文稿选择器，并在应用的临时文件中提供所选文件的副本。`Dialog.Save` 提供一个用于写入的临时文件；`Dialog.SaveCopy` 让用户选择应用生成的文件存放到哪里。
 - **文件**：`WatchFiles` 与桌面上一样监视应用的目录。
 - **密钥**在 iOS 上存入钥匙串，在 Android 上存入应用的存储，并用 Android 密钥库中的密钥加密。
+- **Cookie**：`mygo.Cookies` 和 `Session.Cookies` 读取和更改应用页面的 Cookie，包括 `HttpOnly` 的，所以通过页面让用户登录的应用可以用得到的会话调用 API。在 iOS 上，它们是会话的 `WKWebsiteDataStore` 的 Cookie，与 macOS 上一样，`NewSession` 和 `NewEphemeralSession` 也可用。在 Android 上，它们是应用所有 web 视图共享的 `CookieManager` 的 Cookie：`List` 需要 `CookieFilter.URL`，并且不支持默认会话以外的会话及其 Cookie（`ErrUnsupported`）。`ClearBrowsingData` 在 iOS 上清除所有类型的数据，在 Android 上只清除 Cookie（[Cookie](../app.md#cookie)）。
 - **通知**第一次使用时会请求用户的许可。
 - 手机没有的功能什么都不做：菜单栏、托盘、程序坞、全局快捷键、更新器（应用由应用商店更新）。
 

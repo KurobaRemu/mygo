@@ -4,8 +4,6 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/egoist/mygo/ui"
 )
 
 // ParseRTF returns the attributed text of a document in Rich Text Format,
@@ -241,18 +239,23 @@ func (r *rtfReader) control(word string, num int, hasNum bool) {
 		if !st.skip {
 			r.level = max(0, num)
 		}
-	case "par", "line", "sect", "page":
+	case "par", "sect", "page":
 		if !st.skip && !st.list && st.field != "inst" {
 			r.endParagraph(true)
+		}
+	case "line":
+		// A line break within the paragraph, not a new paragraph.
+		if !st.skip && !st.list && st.field != "inst" {
+			r.emit(string(LineSeparator))
 		}
 	case "pard":
 		st.para = ParagraphStyle{}
 	case "ql", "qj":
-		st.para.Align = ui.Start
+		st.para.Align = AlignStart
 	case "qc":
-		st.para.Align = ui.Center
+		st.para.Align = AlignCenter
 	case "qr":
-		st.para.Align = ui.End
+		st.para.Align = AlignEnd
 	case "plain":
 		st.a, st.hide = Attributes{}, false
 	case "b":
@@ -299,22 +302,29 @@ func (r *rtfReader) control(word string, num int, hasNum bool) {
 			num += 65536
 		}
 		rn := rune(num)
+		r.skipFallback()
 		// A surrogate pair comes as two \u.
-		if rn >= 0xD800 && rn <= 0xDBFF {
-			r.skipFallback()
-			if strings.HasPrefix(r.s[r.i:], "\\u") {
-				r.i++
-				_, low, _ := r.word()
+		if rn >= 0xD800 && rn <= 0xDBFF && strings.HasPrefix(r.s[r.i:], "\\u") {
+			saved := r.i
+			r.i++
+			w, low, ok := r.word()
+			if w == "u" && ok {
 				if low < 0 {
 					low += 65536
 				}
-				rn = 0x10000 + (rn-0xD800)<<10 + (rune(low) - 0xDC00)
+				if low >= 0xDC00 && low <= 0xDFFF {
+					rn = 0x10000 + (rn-0xD800)<<10 + (rune(low) - 0xDC00)
+					r.skipFallback()
+				} else {
+					r.i = saved
+				}
+			} else {
+				r.i = saved
 			}
 		}
 		if utf8.ValidRune(rn) {
 			r.emit(string(rn))
 		}
-		r.skipFallback()
 	}
 }
 

@@ -108,10 +108,175 @@ func isASCIILetter(c byte) bool { return c|0x20 >= 'a' && c|0x20 <= 'z' }
 
 // parseTail parses the source again from the restart point.
 func (d *Document) parseTail() {
+	d.retainedTable = 0
 	at, off := d.restartAt, d.restart
+	if at > 1 && d.frontmatterArrived() {
+		at, off = 1, 0
+		d.restart, d.restartAt = off, at
+	} else if d.resumeTable(at) {
+		return
+	}
 	removed := d.truncate(at, off, true)
 	d.parseShown(nil)
 	d.refsChanged(removed, at, off)
+	d.unheal()
+}
+
+// finishTable keeps a fully visible top-level table when streaming stops.
+// Its block structure does not depend on streaming; only the last cell
+// might have been healed. A held UTF-8 prefix can extend the final
+// cell without changing the row's structure.
+func (d *Document) finishTable() bool {
+	i := d.restartAt
+	if i <= 0 || d.blocks[0].parse.lastChild != int32(i) {
+		return false
+	}
+	b := &d.blocks[i]
+	if b.Kind != Table || !b.Open || int(b.parse.lastChild)-i < tableResumeMinBlocks {
+		return false
+	}
+	if d.cut != len(d.src) && !d.finishTableCell(i, int(b.parse.lastChild)) {
+		return false
+	}
+	d.retainedTable = 0
+	d.unheal()
+	return true
+}
+
+// finishTableCell exposes a partial UTF-8 rune at EOF. Those bytes
+// cannot add a pipe or line ending. Only the last field can change; if
+// it is beyond the table's columns, there is no cell to update.
+func (d *Document) finishTableCell(table, row int) bool {
+	end := len(d.src)
+	if end-d.cut > utf8.UTFMax-1 || utf8.FullRuneInString(d.src[d.cut:]) {
+		return false
+	}
+	start := d.blocks[row].Start
+	line := d.src[start:]
+	if strings.ContainsAny(line, "\r\n") {
+		return false
+	}
+	cells := splitRowAppend(line, d.rowCells)
+	d.rowCells = cells
+	if n := len(cells); n <= len(d.blocks[table].Align) {
+		i := row + n
+		from := start + cells[n-1][0]
+		b := &d.blocks[i]
+		b.Start, b.End = from, end
+		if b.segA == b.segB {
+			d.appendSeg(i, seg{start: int32(from), end: int32(end), cell: true})
+		} else {
+			d.segs[b.segA].end = int32(end)
+		}
+		b.inlOK, b.inl, b.labels, b.text, b.textS = false, nil, nil, "", -1
+		// Any missing columns after this field have zero-length ranges.
+		mark := int32(len(d.segs))
+		for j := i + 1; j < len(d.blocks); j++ {
+			c := &d.blocks[j]
+			c.Start, c.End = end, end
+			c.segA, c.segB, c.segMark = mark, mark, mark
+		}
+		d.blocks[row].End, d.blocks[table].End, d.blocks[0].End = end, end, end
+	}
+	d.cut = end
+	return true
+}
+
+const tableResumeMinBlocks = 64
+
+// resumeTable keeps the complete rows of an open top-level table, and
+// replays its last row (which may have been shown before it ended).
+// Other lines may close the table or open a different block: parse those
+// from the normal restart point.
+func (d *Document) resumeTable(table int) bool {
+	if table >= len(d.blocks) || d.blocks[0].parse.lastChild != int32(table) {
+		return false
+	}
+	b := &d.blocks[table]
+	if b.Kind != Table || !b.Open {
+		return false
+	}
+	row := int(b.parse.lastChild)
+	// Leave small tables on the regular path.
+	if row-table < tableResumeMinBlocks {
+		return false
+	}
+	prev := d.blocks[row].parse.prev
+	if prev <= int32(table) || d.blocks[prev].Header {
+		return false
+	}
+	off := int(d.blocks[row].parse.firstLine)
+	cut := d.displayCut()
+	if off >= cut {
+		return false
+	}
+	src := d.src[:cut]
+	// A complete last row can stay too. Keep a final CR provisional:
+	// an LF arriving next would make it part of CRLF.
+	end, next := lineEndAt(src, off)
+	if end < next && next == d.cut && src[next-1] == '\n' {
+		prev, row, off = int32(row), len(d.blocks), next
+	}
+	if off >= cut {
+		// An incomplete next line can leave the visible table unchanged.
+		return d.streaming && off == d.cut && cut < len(d.src)
+	}
+	for pos := off; pos < cut; {
+		end, next := lineEndAt(src, pos)
+		line := src[pos:end]
+		if _, ok := tableBodyLineSafe(line, true); !ok {
+			if d.streaming {
+				return false
+			}
+			d.parseAfterTableRow(table, prev, row, off)
+			return true
+		}
+		pos = next
+	}
+
+	// The old last cell can stop being healed even when its source did
+	// not change. Its row must be synchronized again.
+	d.retainedTable, d.retainedTableEnd = table, row
+	if d.healedAt > table && d.healedAt < row {
+		d.retainedTableEnd = d.blocks[d.healedAt].Parent
+	}
+	removed := d.truncate(row, off, true)
+	d.blocks[0].parse.lastChild = int32(table)
+	b = &d.blocks[table]
+	b.parse.lastChild, b.parse.open = prev, true
+	b.End = d.blocks[prev].End
+	d.inp.reset()
+	p := blockParser{d: d, src: src, ext: d.ext, current: table, lineNum: int(d.blocks[prev].parse.startLine)}
+	for pos := off; pos < cut; {
+		end, next := lineEndAt(src, pos)
+		p.processLine(pos, end)
+		pos = next
+	}
+	p.finalize(table)
+	d.blocks[0].Next = len(d.blocks)
+	d.tail, d.cut = len(d.blocks)-1, cut
+	d.refsChanged(removed, row, off)
+	d.unheal()
+	return true
+}
+
+// parseAfterTableRow continues through the normal block parser when
+// finished input may close the table. Rows before off cannot change.
+func (d *Document) parseAfterTableRow(table int, prev int32, row, off int) {
+	removed := d.truncate(row, off, true)
+	d.blocks[0].parse.lastChild = int32(table)
+	b := &d.blocks[table]
+	b.parse.lastChild, b.parse.open = prev, true
+	b.End, b.Open = d.blocks[prev].End, false
+	d.inp.reset()
+	d.tail = -1
+	p := blockParser{
+		d: d, src: d.src, ext: d.ext, current: table,
+		lineNum: int(d.blocks[prev].parse.startLine),
+	}
+	p.parseLines(off)
+	d.cut = len(d.src)
+	d.refsChanged(removed, row, off)
 	d.unheal()
 }
 
@@ -119,13 +284,17 @@ func (d *Document) parseTail() {
 // longer the end of a streaming document.
 func (d *Document) unheal() {
 	h := d.healedAt
-	if h < 0 || h >= len(d.blocks) || h == d.tail && d.streaming {
+	if h < 0 || h == d.tail && d.streaming {
 		return
 	}
-	if b := &d.blocks[h]; b.healed {
-		b.inlOK, b.inl, b.labels, b.healed = false, nil, nil, false
-		b.rev++
+	if h < len(d.blocks) {
+		if b := &d.blocks[h]; b.healed {
+			b.inlOK, b.inl, b.labels, b.healed = false, nil, nil, false
+			b.rev++
+		}
 	}
+	clear(d.healedInl)
+	d.healedInl = d.healedInl[:0]
 	d.healedAt = -1
 }
 
@@ -152,6 +321,10 @@ func (d *Document) parseShown(resync func(line int) bool) bool {
 // block starts, with no block open, where one started after the change,
 // from which the blocks parsed before are kept.
 func (d *Document) edit(from, to int, text string) {
+	d.retainedTable = 0
+	if d.editTableRow(from, to, text) {
+		return
+	}
 	old := d.src
 	delta := len(text) - (to - from)
 	prev := 0
@@ -169,16 +342,30 @@ func (d *Document) edit(from, to int, text string) {
 	if prev > 0 {
 		at, off = d.restartOf(prev)
 	}
+	d.src = old[:from] + text + old[to:]
+	if from < d.fmScanned {
+		// The lines before the edit's are still those searched.
+		d.fmScanned = lineStartOf(old, from)
+	}
+	if at > 1 && d.frontmatterArrived() {
+		at, off = 1, 0
+	}
 	segBase := len(d.segs)
 	if at < len(d.blocks) {
 		segBase = int(d.blocks[at].segMark)
 	}
-	tail := append([]Block(nil), d.blocks[at:]...)
-	oldSegs := append([]seg(nil), d.segs[segBase:]...)
-	oldDefs := append([]definition(nil), d.defs...)
+	tail := append(d.editTail[:0], d.blocks[at:]...)
+	oldSegs := append(d.editSegs[:0], d.segs[segBase:]...)
+	oldDefs := append(d.editDefs[:0], d.defs...)
+	defer func() {
+		clear(tail)
+		d.editTail = tail[:0]
+		d.editSegs = oldSegs[:0]
+		clear(oldDefs)
+		d.editDefs = oldDefs[:0]
+	}()
 	oldRestart, oldRestartAt, oldTail, oldCut := d.restart, d.restartAt, d.tail, d.cut
 	removed := d.truncate(at, off, false)
-	d.src = old[:from] + text + old[to:]
 	d.restart, d.restartAt = off, at
 	editEnd := from + len(text)
 	j, met := 0, -1
@@ -258,17 +445,224 @@ func (d *Document) edit(from, to int, text string) {
 		if oldTail >= at+met {
 			d.tail = oldTail + shift
 		}
+		if d.healedAt >= at+met {
+			d.healedAt += shift
+		} else if d.healedAt >= at {
+			d.healedAt = -1
+			clear(d.healedInl)
+			d.healedInl = d.healedInl[:0]
+		}
 		d.cut = oldCut + delta
 	}
 	for m := 0; m < inlLimit; m++ {
 		b := &tail[m]
-		if b.inlOK && b.segB > b.segA {
+		if b.inlOK && !b.healed && b.segB > b.segA && (b.Kind == Paragraph || b.Kind == Heading || b.Kind == TableCell) {
 			segs := oldSegs[int(b.segA)-segBase : int(b.segB)-segBase]
-			d.oldInl = append(d.oldInl, oldInline{int(segs[0].start), b.rev, b.text, slices.Clone(segs), b.inl, b.labels, b.healed})
+			sa := int32(len(d.oldInlSegs))
+			d.oldInlSegs = append(d.oldInlSegs, segs...)
+			d.oldInl = append(d.oldInl, oldInline{int(segs[0].start), b.rev, b.text, sa, int32(len(d.oldInlSegs)), b.inl, b.labels, b.healed})
 		}
 	}
 	d.refsChanged(removed, at, off)
 	d.unheal()
+}
+
+// tableBodyLineSafe reports whether line is guaranteed to continue a GFM
+// table as a body row without opening another block kind, returning the
+// byte offset of its first non-space character.
+func tableBodyLineSafe(line string, allowLinkStart bool) (int, bool) {
+	i := 0
+	for i < len(line) && line[i] == ' ' {
+		i++
+		if i >= codeIndent {
+			return 0, false
+		}
+	}
+	if i >= len(line) || line[i] == '\t' {
+		return 0, false
+	}
+	switch line[i] {
+	case '[':
+		// A link can start a row; a footnote definition can end it.
+		if !allowLinkStart || i+1 < len(line) && line[i+1] == '^' {
+			return 0, false
+		}
+	case '>', '#', '`', '~', '<', '-', '_', '*', '+', '$', '\\':
+		return 0, false
+	}
+	if isASCIIDigit(line[i]) {
+		return 0, false
+	}
+	if !rowHasCells(line[i:]) {
+		return 0, false
+	}
+	return i, true
+}
+
+// editTableRow updates a single body row of a top-level GFM table in
+// place when [from, to) -> text stays on that line, keeps it a plain
+// table row, and preserves which cells are non-empty.
+func (d *Document) editTableRow(from, to int, text string) bool {
+	if d.streaming || d.ext&ExtTables == 0 {
+		return false
+	}
+	old := d.src
+	if strings.ContainsAny(text, "\r\n") || strings.ContainsAny(old[from:to], "\r\n") {
+		return false
+	}
+	tbl := -1
+	for j := 1; j < len(d.blocks); j = d.blocks[j].Next {
+		if int(d.blocks[j].parse.firstLine) > from {
+			break
+		}
+		tbl = j
+	}
+	if tbl < 0 || d.blocks[tbl].Kind != Table || d.blocks[tbl].parse.joined != 0 {
+		return false
+	}
+	cols := int(d.blocks[tbl].parse.columns)
+	stride := 1 + cols
+	numRows := (d.blocks[tbl].Next - (tbl + 1)) / stride
+	if cols <= 0 || numRows <= 1 || tbl+1+numRows*stride != d.blocks[tbl].Next {
+		return false
+	}
+	lo, hi := 1, numRows
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if int(d.blocks[tbl+1+mid*stride].parse.firstLine) <= from {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	r := lo - 1
+	if r < 1 {
+		return false
+	}
+	row := tbl + 1 + r*stride
+	rb := &d.blocks[row]
+	if rb.Kind != TableRow || rb.Header {
+		return false
+	}
+	rowLineStart := int(rb.parse.firstLine)
+	rowLineEnd := lineEndFrom(old, rowLineStart)
+	if from < rowLineStart || to > rowLineEnd {
+		return false
+	}
+	newLine := old[rowLineStart:from] + text + old[to:rowLineEnd]
+	firstNS, ok := tableBodyLineSafe(newLine, false)
+	if !ok {
+		return false
+	}
+	cells := splitRowAppend(newLine[firstNS:], d.rowCells)
+	d.rowCells = cells
+	for k := range cols {
+		newNonEmpty := k < len(cells) && cells[k][1] > cells[k][0]
+		cb := &d.blocks[row+1+k]
+		if newNonEmpty != (cb.segB > cb.segA) {
+			return false
+		}
+	}
+
+	delta := len(text) - (to - from)
+	d.src = old[:from] + text + old[to:]
+
+	base := rowLineStart + firstNS
+	lineRestLen := len(newLine) - firstNS
+	rb.Start = base
+	rowEnd := base
+	for k := range cols {
+		cb := &d.blocks[row+1+k]
+		at := base + lineRestLen
+		if k < len(cells) {
+			at = base + cells[k][0]
+		}
+		newEnd := at
+		if k < len(cells) && cells[k][1] > cells[k][0] {
+			newEnd = base + cells[k][1]
+		}
+		if newEnd > rowEnd {
+			rowEnd = newEnd
+		}
+		if cb.inlOK && old[cb.Start:cb.End] == d.src[at:newEnd] {
+			if cellDelta := at - cb.Start; cellDelta != 0 {
+				for x := range cb.inl {
+					cb.inl[x].Start += cellDelta
+					cb.inl[x].End += cellDelta
+				}
+			}
+			if cb.textS >= 0 {
+				cb.text = d.src[at:newEnd]
+				cb.textS = int32(at)
+			}
+		} else {
+			cb.inlOK, cb.inl, cb.labels, cb.text, cb.textS = false, nil, nil, "", -1
+		}
+		cb.Start, cb.End = at, newEnd
+		if cb.segB > cb.segA {
+			d.segs[cb.segA].start = int32(at)
+			d.segs[cb.segA].end = int32(newEnd)
+		}
+	}
+	rb.End = rowEnd
+
+	if r == numRows-1 {
+		d.blocks[tbl].End = rowEnd
+	} else {
+		d.blocks[tbl].End += delta
+	}
+	if d.blocks[tbl].Next == len(d.blocks) {
+		d.blocks[0].End = d.blocks[tbl].End
+	} else {
+		d.blocks[0].End += delta
+	}
+
+	if delta != 0 {
+		next := rb.Next
+		for m := next; m < len(d.blocks); m++ {
+			b := &d.blocks[m]
+			b.Start += delta
+			b.End += delta
+			b.parse.firstLine += int32(delta)
+			if b.textS >= 0 {
+				b.textS += int32(delta)
+			}
+			if b.inlOK && len(b.inl) > 0 {
+				for x := range b.inl {
+					b.inl[x].Start += delta
+					b.inl[x].End += delta
+				}
+			}
+		}
+		if next < len(d.blocks) {
+			for s := int(d.blocks[next].segMark); s < len(d.segs); s++ {
+				d.segs[s].start += int32(delta)
+				d.segs[s].end += int32(delta)
+			}
+		}
+		for i := range d.defs {
+			if d.defs[i].at >= rowLineEnd {
+				d.defs[i].at += delta
+			}
+		}
+		for k, lr := range d.refs {
+			if lr.at >= rowLineEnd {
+				lr.at += delta
+				d.refs[k] = lr
+			}
+		}
+		if d.restart >= rowLineEnd {
+			d.restart += delta
+		}
+		d.cut += delta
+		if from < d.fmScanned {
+			d.fmScanned = rowLineStart
+		}
+	}
+	clear(d.oldInl)
+	d.oldInl = d.oldInl[:0]
+	d.oldInlSegs = d.oldInlSegs[:0]
+	return true
 }
 
 // truncate drops the blocks from index at, parsed from offset off, and
@@ -277,11 +671,18 @@ func (d *Document) edit(from, to int, text string) {
 func (d *Document) truncate(at, off int, saveOldInl bool) map[string]linkRef {
 	clear(d.oldInl)
 	d.oldInl = d.oldInl[:0]
+	d.oldInlSegs = d.oldInlSegs[:0]
+	d.lastAlign = nil
 	if saveOldInl {
 		for i := at; i < len(d.blocks); i++ {
 			b := &d.blocks[i]
-			if b.inlOK && b.segB > b.segA {
-				d.oldInl = append(d.oldInl, oldInline{int(d.segs[b.segA].start), b.rev, b.text, slices.Clone(d.segsOf(b)), b.inl, b.labels, b.healed})
+			if b.Kind == Table && len(b.Align) > 0 {
+				d.lastAlign = b.Align
+			}
+			if b.inlOK && !b.healed && b.segB > b.segA && (b.Kind == Paragraph || b.Kind == Heading || b.Kind == TableCell) {
+				sa := int32(len(d.oldInlSegs))
+				d.oldInlSegs = append(d.oldInlSegs, d.segsOf(b)...)
+				d.oldInl = append(d.oldInl, oldInline{int(d.segs[b.segA].start), b.rev, b.text, sa, int32(len(d.oldInlSegs)), b.inl, b.labels, b.healed})
 			}
 		}
 	}
@@ -378,12 +779,7 @@ func (d *Document) refsChanged(removed map[string]linkRef, at, off int) {
 }
 
 func containsString(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
 // lineStartOf returns the offset of the start of the line holding off.
@@ -453,6 +849,24 @@ func (d *Document) parse(off, end int, resync func(line int) bool) bool {
 	d.tail = -1
 	d.restart, d.restartAt = off, len(d.blocks)
 	src := p.src
+	if off == 0 && d.ext&ExtFrontmatter != 0 {
+		if fm, ok := d.frontmatter(src); ok {
+			d.addFrontmatter(src, fm)
+			off = fm.next
+			if fm.complete {
+				d.restart, d.restartAt = off, len(d.blocks)
+			} else {
+				// More text may continue the closing fence's line: parse it
+				// again from the top.
+				d.restart, d.restartAt = 0, 1
+			}
+		}
+	}
+	return p.parseLines(off)
+}
+
+func (p *blockParser) parseLines(off int) bool {
+	d, src := p.d, p.src
 	pos := off
 	// The next \n and \r, found once each, so that lines ending in one
 	// of them alone take linear time.
@@ -492,6 +906,7 @@ func (d *Document) parse(off, end int, resync func(line int) bool) bool {
 			for p.current > 0 {
 				p.current = p.finalize(p.current)
 			}
+			d.lastAlign = nil
 			return true
 		}
 		p.processLine(pos, lineEnd)
@@ -518,6 +933,7 @@ func (d *Document) parse(off, end int, resync func(line int) bool) bool {
 		}
 	}
 	d.blocks[0].Next = len(d.blocks)
+	d.lastAlign = nil
 	return false
 }
 
@@ -1365,7 +1781,8 @@ func (p *blockParser) tableStart(container *int) bool {
 		return false
 	}
 	line := p.ln[p.firstNonspace:]
-	aligns, ok := scanDelimiterRow(line)
+	var alignBuf [16]Align
+	aligns, ok := scanDelimiterRowAppend(line, alignBuf[:0])
 	if !ok {
 		return false
 	}
@@ -1374,7 +1791,8 @@ func (p *blockParser) tableStart(container *int) bool {
 	if h.pad != 0 {
 		return false
 	}
-	cells := splitRow(header)
+	cells := splitRowAppend(header, d.rowCells)
+	d.rowCells = cells
 	if len(cells) != len(aligns) {
 		b.parse.tableTried = true
 		return false
@@ -1401,7 +1819,12 @@ func (p *blockParser) tableStart(container *int) bool {
 		b.text, b.textS = "", -1
 	}
 	t := &d.blocks[table]
-	t.Align = aligns
+	if len(d.lastAlign) == len(aligns) && slices.Equal(d.lastAlign, aligns) {
+		t.Align = d.lastAlign
+		d.lastAlign = nil
+	} else {
+		t.Align = slices.Clone(aligns)
+	}
 	t.parse.columns = int32(len(aligns))
 	row := p.addChild(table, TableRow, int(h.start))
 	d.blocks[row].Header = true
@@ -1419,7 +1842,8 @@ func (p *blockParser) tableStart(container *int) bool {
 func (p *blockParser) tableRow(t int) {
 	start := p.lineStart + p.firstNonspace
 	line := p.ln[p.firstNonspace:]
-	cells := splitRow(line)
+	cells := splitRowAppend(line, p.d.rowCells)
+	p.d.rowCells = cells
 	row := p.addChild(t, TableRow, start)
 	p.addCells(row, start, line, cells, int(p.d.blocks[t].parse.columns))
 	p.finalize(row)
@@ -1429,7 +1853,7 @@ func (p *blockParser) tableRow(t int) {
 // addCells adds the cells of a row, as many as the table has columns,
 // those missing empty.
 func (p *blockParser) addCells(row, base int, line string, cells [][2]int, columns int) {
-	for k := 0; k < columns; k++ {
+	for k := range columns {
 		at := base + len(line)
 		if k < len(cells) {
 			at = base + cells[k][0]
@@ -1599,7 +2023,12 @@ func (d *Document) contentOf(i int) (string, int) {
 		b.text, b.textS = d.src[segs[0].start:last.end], segs[0].start
 		return b.text, int(b.textS)
 	}
+	total := len(segs) - 1
+	for _, s := range segs {
+		total += int(s.pad) + int(s.end-s.start)
+	}
 	var sb strings.Builder
+	sb.Grow(total)
 	for k, s := range segs {
 		for range s.pad {
 			sb.WriteByte(' ')

@@ -86,9 +86,9 @@ the host, a plugin, the resources or the configuration builds and installs the
 whole app again.
 
 Go can't swap code in a running program, so a change restarts the app, and the
-app comes back where it was. Scroll offsets, where a `ui.Router` is and what
-widgets keep with `ui.Local` return by themselves. One line brings back the app's
-own values, unexported fields and all, with no tags or methods on its types:
+app comes back where it was. Scroll offsets and where a `ui.Router` is return by
+themselves. One line brings back the app's own values, the values of its signals,
+unexported fields and all, with no tags or methods on its types:
 
 ```go
 a := &app{tab: 0}
@@ -157,6 +157,10 @@ running after `mygo dev` ends, as starting it again is slow.
   and `App.OnActivate`. Frames stop in between. The system may end an app in
   the background: `App.OnSaveState` keeps what it needs to come back, which
   the next launch finds in `App.RestoredState`.
+- **File associations** (`fileAssociations`) list the app in the Files app
+  for their files, which reach `App.OnOpenFile`: on iOS where they are, on
+  Android as copies in the app's cache. On Android the app is also a target
+  of the Share sheet for their MIME types.
 - **Memory**: `App.OnMemoryWarning` is called as the system runs short. Native
   UI lets go of its renderer's textures and its caches of text then, and the
   next frame makes them again.
@@ -168,7 +172,19 @@ running after `mygo dev` ends, as starting it again is slow.
 - **Files**: `WatchFiles` watches the app's directories as on the
   desktop.
 - **Secrets** go to the Keychain on iOS, and on Android to the app's
-  storage, encrypted with a key of Android's keystore.
+  storage, encrypted with a key of Android's keystore; those stored with
+  a presence (`SecretOptions`) are read after the system's prompt, Face
+  ID, a fingerprint or the passcode ([Secrets](../native.md#secrets)).
+- **Cookies**: `mygo.Cookies` and `Session.Cookies` read and change the
+  cookies of the app's pages, `HttpOnly` ones included, so an app that
+  signs the user in through a page can call APIs with the session it got.
+  On iOS they are those of the session's `WKWebsiteDataStore`, as on macOS,
+  and `NewSession` and `NewEphemeralSession` work. On Android they are
+  `CookieManager`'s, which every web view of the app shares: `List` needs a
+  `CookieFilter.URL`, and sessions other than the default one, their
+  cookies included, are unsupported (`ErrUnsupported`). `ClearBrowsingData`
+  clears all kinds of data on iOS and cookies alone on Android
+  ([Cookies](../app.md#cookies)).
 - **Notifications** ask for the user's permission the first time.
 - What phones lack does nothing: menu bars, trays, the Dock, global
   shortcuts, the updater (stores update apps).
