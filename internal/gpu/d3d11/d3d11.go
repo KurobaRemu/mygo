@@ -1422,7 +1422,12 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 	mask, scissor := ^uintptr(0), gpu.Scissor{} // what no batch has, to bind the first's
 	for i := range b.Batches {
 		bt := &b.Batches[i]
-		if bt.Count == 0 || !meets(b.Within(i, bt.Scissor), areas) {
+		within := bt.Scissor
+		if part != nil {
+			// Where its instances draw (gpu.Builder.BoundBatches).
+			within = b.Within(i, within)
+		}
+		if bt.Count == 0 || !meets(within, areas) {
 			continue
 		}
 		wantVS, want, wantBlend := r.pipeline(bt)
@@ -1468,7 +1473,7 @@ func (r *Renderer) drawBuilt(s *scene.Scene, b *gpu.Builder, rtv uintptr, part *
 		// Drawn once in each rectangle of the part it meets, which are
 		// apart from each other.
 		for _, a := range areas {
-			sc := bt.Scissor.Intersect(a) // a D3D11_RECT
+			sc := within.Intersect(a) // a D3D11_RECT
 			if sc.Empty() {
 				continue
 			}

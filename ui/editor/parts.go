@@ -42,10 +42,14 @@ type parts struct {
 	queryIn                               *ui.TextInputElement
 	goIn                                  ui.Element
 	caretAnchor, hoverAnchor, popupAnchor ui.Element
-	popupPanel                            ui.Element
-	focusGoTo                             bool
-	hoverWait, hoverHide                  func()
-	hoverAsked                            int
+	// markAnchor covers the gutter mark under the pointer and shows its
+	// Tooltip, markTipText.
+	markAnchor           ui.Element
+	markTipText          *ui.Signal[string]
+	popupPanel           ui.Element
+	focusGoTo            bool
+	hoverWait, hoverHide func()
+	hoverAsked           int
 }
 
 // mountParts makes the parts of the editor around its text.
@@ -137,6 +141,8 @@ func (ed *editor) mountParts(c *ui.Context) {
 	// The anchors the popovers attach to: a box a DIP wide at the text.
 	anchor := func() ui.Element { return ui.Box() }
 	p.caretAnchor, p.hoverAnchor, p.popupAnchor = anchor(), anchor(), anchor()
+	p.markTipText = ui.NewSignal("")
+	p.markAnchor = anchor().Tooltip(p.markTipText)
 	ui.Popover(p.caretAnchor, p.compOpen, func(panel ui.Element) {
 		panel.Role(ui.RoleList).Label(tx.Completions()).Style(style.Cursor(style.CursorDefault))
 		ui.Dynamic(func() {
@@ -414,6 +420,7 @@ func (ed *editor) placeParts(w, h float32) {
 			ed.hover.close()
 		}
 	}
+	ed.placeMarkTip()
 	at(p.caretAnchor, ed.complete.at, ed.complete.open())
 	at(p.hoverAnchor, ed.hover.start, ed.hover.shown)
 	at(p.popupAnchor, ed.popup.at, ed.popup.shown)

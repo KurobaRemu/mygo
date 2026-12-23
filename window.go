@@ -420,6 +420,8 @@ type Window struct {
 	// Only the bridge knows it, so messages posted from elsewhere (an
 	// iframe of another origin) are ignored.
 	secret string
+	// runtimeName is kept for later builds of the page's scripts.
+	runtimeName string
 	// preload is PageOptions.PreloadScript, which the scripts of the pages
 	// loaded later keep (pageScripts), in their iframes too with
 	// preloadAllFrames.
@@ -898,6 +900,7 @@ func (w *Window) platformOptions(o *WindowOptions) *platform.WindowOptions {
 			p.X, p.Y = overFlyout(o.Parent.native.Bounds(), platform.Size{Width: p.Width, Height: p.Height})
 		}
 	}
+	w.runtimeName = po.RuntimeName
 	w.preload, w.preloadAllFrames = po.PreloadScript, po.PreloadAllFrames
 	if w.fit != nil {
 		w.fit.zoom = p.Zoom

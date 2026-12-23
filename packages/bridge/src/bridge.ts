@@ -34,8 +34,13 @@ let rootStyle: HTMLStyleElement | null = null;
   const post = (m: string, urgent?: boolean) => raw.post(__MYGO_CONFIG__.secret + m, urgent);
 
   const { runtime, internal, restored } = createRuntime(__MYGO_CONFIG__, post);
-  Object.defineProperty(w, "mygo", { value: runtime, enumerable: true });
-  Object.defineProperty(w, "__mygo", { value: Object.freeze({ ...internal, find, stopFind }) });
+  // Give mygo-runtime a stable reference even when the page owns window.mygo.
+  Object.defineProperty(w, "__mygo", { value: Object.freeze({ ...internal, find, stopFind, runtime }) });
+  const name = __MYGO_CONFIG__.runtimeName;
+  const descriptor = { value: runtime, enumerable: true };
+  if (!name || name in w || !Reflect.defineProperty(w, name, descriptor)) {
+    Object.defineProperty(w, "mygo", descriptor);
+  }
 
   // A window with a hidden title bar tells its pages the room its window
   // controls take, from document start on: CSS variables on :root.

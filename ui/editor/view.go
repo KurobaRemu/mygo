@@ -46,6 +46,7 @@ type view struct {
 	descent    float32
 	charWidth  float32 // the advance of "0", for columns
 	textGen    uint64  // the text system's generation the widths are of
+	facesGen   uint64  // the text system's font generation they are of
 	tabSize    int
 	wrap       bool
 	wrapWidth  float32
@@ -593,13 +594,14 @@ func (v *view) setStyle(f Font, lineHeight, scale float32, tabSize int) {
 	v.shaped.sys = sys
 	// A new generation of the text system shapes text anew, as when the
 	// language the app shows changes, which the editor's text, naming
-	// none, is shaped in: what was measured and shaped is to be again.
-	gen := sys.Generation()
-	if v.style == style && v.lineHeight == lh && v.tabSize == tabSize && v.scale == scale && v.textGen == gen {
+	// none, is shaped in: what was measured and shaped is to be again. So
+	// does a font registered under the family it names.
+	gen, faces := sys.Generation(), sys.FontGeneration()
+	if v.style == style && v.lineHeight == lh && v.tabSize == tabSize && v.scale == scale && v.textGen == gen && v.facesGen == faces {
 		return
 	}
-	if v.textGen != gen {
-		v.textGen = gen
+	if v.textGen != gen || v.facesGen != faces {
+		v.textGen, v.facesGen = gen, faces
 		v.widths.other = nil
 		clear(v.faceWidths)
 		v.shaped.prev, v.shaped.cur = nil, nil

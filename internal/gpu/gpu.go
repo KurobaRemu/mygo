@@ -325,7 +325,8 @@ type Builder struct {
 	batchBounds  []Scissor
 	fold         scene.TranslationFolder
 	opaque       bool
-	joinSmall    bool // whether the last batch joinLast saw covers few pixels
+	joinSmall    bool // whether the last batch joinLast saw covers few pixels (joinArea)
+	joinPlain    bool // whether the last batch may join Plain with Glyph or Subpixel (joinGlyphArea)
 	culled       []bool
 	plan         []cullInfo
 	planStack    []clip
@@ -525,7 +526,7 @@ func (b *Builder) Build(s *scene.Scene, image func(*scene.Image) uintptr) *scene
 	b.Backdrops = b.Backdrops[:0]
 	b.Stops = b.Stops[:0]
 	b.OpaqueCores = 0
-	b.joinSmall = false
+	b.joinSmall, b.joinPlain = false, false
 	everything := scene.Rect{X: -1e6, Y: -1e6, W: 2e6, H: 2e6}
 	b.stack = append(b.stack[:0], clip{rect: everything, bounds: scene.Rect{W: float32(s.Width), H: float32(s.Height)},
 		scissor: Scissor{0, 0, int32(s.Width), int32(s.Height)}})
@@ -795,20 +796,33 @@ func (b *Builder) glyphInstance(in *Instance, s *scene.Scene, op *scene.Op, g *s
 // pixels, the worst of them costs what the call it saves does.
 const joinArea = 128 * 128
 
+// joinGlyphArea is the most pixels of plain fills joinLast joins with glyphs
+// or subpixel glyphs into their two-class shader (Plain|Glyph or
+// Plain|Subpixel), where glyphs pay nothing extra and plain fills pay about
+// 0.02 ns a pixel (1.2 µs / 0.02 ns ≈ 60,000 px²).
+const joinGlyphArea = 4 * joinArea
+
 // joinLast joins the last batch, which no instance joins any more, into the
 // one before it when they differ only in their class and each batch they
-// were made of covers few pixels (joinArea): one batch of the general
-// class, Joined holding their classes. Scenes that interleave classes op by
-// op (each box a shadow then its fill, each row a fill then its label) would
-// otherwise draw a call per instance, which costs the CPU more than drawing
-// their few pixels with a shader of several classes costs the GPU. Batches
-// covering more keep their class, and their shader specialized for it.
+// were made of covers few pixels (joinArea), or when joining plain fills of
+// at most joinGlyphArea pixels with glyphs or subpixel glyphs into their
+// two-class shader: one batch of the general class, Joined holding their
+// classes. Scenes that interleave classes op by op (each box a shadow then
+// its fill, each row a fill then its label, a transcript of pills and
+// paragraphs) would otherwise draw a call per run, which costs the CPU more
+// than drawing their pixels with a shader of two classes costs the GPU.
+// Batches covering more keep their class, and their shader specialized for it.
 func (b *Builder) joinLast() {
 	n := len(b.Batches)
 	if n == 0 || !b.Classes || b.NoClasses || b.NoJoin {
 		return
 	}
 	bt := &b.Batches[n-1]
+	btClass := bt.Classes()
+	limit := float32(joinArea)
+	if btClass == 1<<ClassPlain {
+		limit = joinGlyphArea
+	}
 	// The pixels of its quads (as the vertex shader grows them), at most.
 	area := float32(0)
 	for _, in := range b.Instances[bt.Start : bt.Start+bt.Count] {
@@ -816,27 +830,36 @@ func (b *Builder) joinLast() {
 		if in.Params[0] == 1 {
 			e += 3 * in.Params[2]
 		}
-		if area += (in.Rect[2] + 2*e) * (in.Rect[3] + 2*e); area > joinArea {
+		if area += (in.Rect[2] + 2*e) * (in.Rect[3] + 2*e); area > limit {
 			break
 		}
 	}
-	fits := area <= joinArea
-	if last := &b.Batches[max(n-2, 0)]; n > 1 && b.joinSmall && fits && last.Scissor == bt.Scissor &&
+	small := area <= joinArea
+	plainGlyph := btClass == 1<<ClassGlyph || btClass == 1<<ClassSubpixel || (btClass == 1<<ClassPlain && area <= joinGlyphArea)
+	if last := &b.Batches[max(n-2, 0)]; n > 1 && last.Scissor == bt.Scissor &&
 		last.ClipMask == bt.ClipMask && last.Opaque == bt.Opaque && last.Effect == nil && bt.Effect == nil && !last.Hole && !bt.Hole &&
 		(last.Image == 0 || bt.Image == 0 || last.Image == bt.Image) {
-		if j := last.Classes() | bt.Classes(); j != 1<<last.Class {
-			last.Class, last.Joined = ClassGeneral, j
-			if j&1 != 0 {
-				last.Joined = 0 // a general batch among them: every path
+		j := last.Classes() | btClass
+		isPlainGlyph := j == 1<<ClassPlain|1<<ClassGlyph || j == 1<<ClassPlain|1<<ClassSubpixel
+		if (b.joinSmall && small) || (b.joinPlain && plainGlyph && isPlainGlyph) {
+			if j != 1<<last.Class {
+				last.Class, last.Joined = ClassGeneral, j
+				if j&1 != 0 {
+					last.Joined = 0 // a general batch among them: every path
+				}
 			}
+			last.Count += bt.Count
+			last.Continuous = last.Continuous || bt.Continuous
+			last.Image |= bt.Image
+			last.Chroma |= bt.Chroma
+			b.Batches = b.Batches[:n-1]
+			b.joinSmall = b.joinSmall && small
+			b.joinPlain = b.joinPlain && plainGlyph && isPlainGlyph
+			return
 		}
-		last.Count += bt.Count
-		last.Continuous = last.Continuous || bt.Continuous
-		last.Image |= bt.Image
-		last.Chroma |= bt.Chroma
-		b.Batches = b.Batches[:n-1]
 	}
-	b.joinSmall = fits
+	b.joinSmall = small
+	b.joinPlain = plainGlyph
 }
 
 // Classes returns the classes of the instances of b, a bit (1 << Class) for
@@ -1249,6 +1272,39 @@ func ringCore(r scene.Rect, radii, bw [4]float32, continuous bool) Scissor {
 	return shadowCore(r, radii, continuous).intersect(shadowCore(inner, innerRadii, continuous))
 }
 
+// singleSideBorderQuad trims quad to the single non-zero side of a border-only
+// fill when only one of bw (top, right, bottom, left) is positive: on the
+// three zero-width sides the outer and inner edges coincide and the inner
+// corner radii are never larger than the outer ones, so outer - inner coverage
+// is 0 there. Without trimming, planBands emits a bandMargin strip along each
+// zero-width side (up to three empty draw calls per header divider).
+func singleSideBorderQuad(quad Scissor, r scene.Rect, radii, bw [4]float32) Scissor {
+	side := -1
+	for i, w := range bw {
+		if w > 0 {
+			if side >= 0 {
+				return quad
+			}
+			side = i
+		}
+	}
+	switch side {
+	case 0: // top
+		reach := max(bw[0], radii[0], radii[1]) + bandMargin
+		quad.Bottom = min(quad.Bottom, int32(math.Ceil(float64(r.Y+reach))))
+	case 1: // right
+		reach := max(bw[1], radii[1], radii[2]) + bandMargin
+		quad.Left = max(quad.Left, int32(math.Floor(float64(r.X+r.W-reach))))
+	case 2: // bottom
+		reach := max(bw[2], radii[2], radii[3]) + bandMargin
+		quad.Top = max(quad.Top, int32(math.Floor(float64(r.Y+r.H-reach))))
+	case 3: // left
+		reach := max(bw[3], radii[0], radii[3]) + bandMargin
+		quad.Right = min(quad.Right, int32(math.Ceil(float64(r.X+reach))))
+	}
+	return quad
+}
+
 // addFill appends the instance of a fill. A fill that draws only its border
 // (a transparent solid color, a border of some width: focus rings, outlines,
 // card borders around window-sized panels, and circles) is drawn as
@@ -1290,12 +1346,25 @@ func (b *Builder) addFill(s *scene.Scene, in Instance, op *scene.Op) {
 	if !op.Continuous {
 		// In bands that follow round corners (bands.go).
 		inner, innerRadii := scene.InnerRadii(op.Rect, in.Radii, in.UV)
+		full := quad
+		if inner.W > 0 && inner.H > 0 {
+			quad = singleSideBorderQuad(quad, op.Rect, in.Radii, in.UV)
+			if quad.Empty() {
+				return
+			}
+		}
 		edges := [2]rounded{{op.Rect, in.Radii}, {inner, innerRadii}}
-		if !b.planBands(quad, &edges[0], edges[:]) {
-			b.addCut(in, 0, op.Transform)
+		if b.planBands(quad, &edges[0], edges[:]) {
+			b.addBands(in, op.Transform)
 			return
 		}
-		b.addBands(in, op.Transform)
+		if quad != full && full.area()-quad.area() > bandCost {
+			b.scissorBatches(quad, true)
+			b.addCut(in, 0, op.Transform)
+			b.scissorBatches(Scissor{}, false)
+			return
+		}
+		b.addCut(in, 0, op.Transform)
 		return
 	}
 	core := ringCore(op.Rect, in.Radii, in.UV, true)

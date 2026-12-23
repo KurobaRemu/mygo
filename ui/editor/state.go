@@ -192,8 +192,20 @@ type State struct {
 	// own.
 	ContextMenu func(m *ui.Menu)
 	// GutterMarks marks lines in the gutter, as breakpoints or
-	// bookmarks: a dot of their color.
+	// bookmarks: a dot of their color, or their Icon.
 	GutterMarks []GutterMark
+	// GutterMarkColumn keeps the room of the gutter's icon column from
+	// the start, so the text does not move when the first icon is set, as
+	// a code editor's glyph margin does.
+	GutterMarkColumn bool
+	// GutterMarkHint, when its Color is set, shows on the line under the
+	// pointer in the gutter that has no mark, offering one, as a faint
+	// bookmark or breakpoint: its Icon in its Color, and its Tooltip over
+	// it ("Add bookmark"). Its Line is not used.
+	GutterMarkHint GutterMark
+	// OnGutterMarkClick is called for a click in the icon column, before
+	// OnGutterClick, which the rest of the gutter keeps.
+	OnGutterMarkClick func(line int)
 	// LineBackgrounds fill the rows of lines with colors, under the
 	// text and the selections, as the statement a key runs: not the
 	// gutter, nor the lines folds hide. They keep their line numbers as
@@ -320,6 +332,13 @@ const (
 type GutterMark struct {
 	Line  int
 	Color style.Color
+	// Icon is the shape drawn in Color; the zero value is a dot. The gutter
+	// widens to make room for an icon.
+	Icon GutterIcon
+	// Tooltip shows by the mark while the pointer rests on it, as an
+	// element's tooltip does (ui.Element.Tooltip), and describes it to
+	// assistive technology.
+	Tooltip string
 }
 
 // LineBackground fills lines First to Last, from 0, with Color. The lines
@@ -360,7 +379,7 @@ func (st *State) options() options {
 		backgrounds: st.LineBackgrounds, textBgs: st.TextBackgrounds, semantic: st.SemanticTokens, diffBase: st.DiffBase, changeColumn: st.ChangeColumn, onCompletion: st.OnCompletion, onHover: st.OnHover, onDefinition: st.OnDefinition,
 		hoverDelay: st.HoverDelay, noPointerHover: st.NoPointerHover,
 		noDefinitionClick: st.NoDefinitionClick, noDefinitionLink: st.NoDefinitionLink,
-		onGutterClick: st.OnGutterClick, contextMenu: st.ContextMenu, onInput: st.OnInput, noInputMethod: st.NoInputMethod, minDigits: gutterDigits(st.GutterDigits), gutterPad: st.GutterPadding,
+		onGutterClick: st.OnGutterClick, markColumn: st.GutterMarkColumn, markHint: st.GutterMarkHint, onMarkClick: st.OnGutterMarkClick, contextMenu: st.ContextMenu, onInput: st.OnInput, noInputMethod: st.NoInputMethod, minDigits: gutterDigits(st.GutterDigits), gutterPad: st.GutterPadding,
 		renderFindBar: st.RenderFindBar, renderGoToLine: st.RenderGoToLine,
 		renderCompletions: st.RenderCompletions, renderHover: st.RenderHover,
 	}

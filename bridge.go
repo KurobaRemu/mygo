@@ -25,14 +25,15 @@ import (
 // window's pages.
 func (w *Window) bridgeScript() string {
 	return bridge.Script(bridge.Config{
-		Platform: jsPlatform(),
-		WindowID: w.top().id, // the window a web view is in
-		Version:  Version,
-		Secret:   w.secret,
-		Locale:   App.Locale(),
-		Dir:      appDir(),
-		Fit:      w.fitLimits(),
-		IPC:      ipcConfig(),
+		Platform:    jsPlatform(),
+		WindowID:    w.top().id, // the window a web view is in
+		Version:     Version,
+		Secret:      w.secret,
+		RuntimeName: w.runtimeName,
+		Locale:      App.Locale(),
+		Dir:         appDir(),
+		Fit:         w.fitLimits(),
+		IPC:         ipcConfig(),
 	})
 }
 

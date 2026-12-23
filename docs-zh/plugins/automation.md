@@ -81,17 +81,23 @@ adb forward tcp:9000 localabstract:app
 | `invalid_request` | 没有 `method`，或 `params` 不是该方法接受的，或其中的值无法使用。 |
 | `unknown_method` | 没有这个方法。 |
 | `no_window` | 没有窗口拥有该 ID，或应用没有窗口。 |
+| `no_tray` | 没有活动托盘图标匹配选择器。 |
+| `no_tray_menu` | 选中的托盘图标没有菜单。 |
+| `no_tray_item` | 没有菜单项匹配托盘菜单路径。 |
 | `no_element` | 窗口最后一帧中没有元素拥有该 ID 或 `key`。 |
 | `unsupported` | 窗口无法执行该操作，例如读取页面的元素。 |
 | `timeout` | `idle` 等待超过 `timeout`，已超时。 |
 | `failed` | 应用无法完成，例如脚本抛出异常。 |
 
-除 `instance` 和 `windows` 外，每个方法都接受一个 `window`，即 `windows` 列出的 ID；省略时取获得焦点的窗口，没有则取第一个窗口。坐标和尺寸以 DIP 为单位，相对于窗口的内容，元素的边界也是如此。
+除 `instance`、`windows` 和托盘方法外，每个方法都接受一个 `window`，即 `windows` 列出的 ID；省略时取获得焦点的窗口，没有则取第一个窗口。托盘方法（`trays`、`trayMenu`、`tray`）接受托盘选择器；只有一个托盘图标时可以省略。坐标和尺寸以 DIP 为单位，相对于窗口的内容，元素的边界也是如此。
 
 | 方法 | 参数 | 结果 |
 | --- | --- | --- |
 | `instance` | | `{pid, started}` （仅可发现的实例） |
 | `windows` | | `{windows: [{id, title, kind, url?, bounds, contentBounds, focused, visible}]}` |
+| `trays` | | `{trays: [{index, id?, title?, tooltip?, hasMenu, hasClick}]}` |
+| `trayMenu` | `tray?`、`index?`、`id?`、`title?`、`tooltip?` | `{tray, items}` |
+| `tray` | `tray?`、`index?`、`id?`、`title?`、`tooltip?`、`path?`、`action?` | `{}` |
 | `tree` | `window` | `{window, focus?, nodes: [...], announcements?}` |
 | `act` | `window`, `id` 或 `key`, `action`, `text?`, `from?`, `to?` | `{}` |
 | `input` | `window`, `events` | `{}` |
@@ -181,6 +187,18 @@ ui.Button("Add").Key("add")
 
 内容会在绘制下一帧之前依次处理同一个请求中的事件，就像处理同时到达的事件一样。当某个事件依赖前一个事件显示的结果时（例如向点击聚焦的文本框输入），在两者之间用 `idle` 等待。输入发送到原生 UI 的窗口；页面回答 `unsupported`，客户端用 `eval` 驱动它们。
 
+### trayMenu 和 tray
+
+`trays` 按创建顺序列出活动托盘图标。`trayMenu` 返回选中托盘图标的嵌套菜单项，包括标签、角色、启用状态、选中状态、分隔线和子菜单。只有一个托盘图标时可以省略选择器；有多个托盘图标时，使用 `index`、`id`、`title` 或 `tooltip` 选择。
+
+省略 `path` 时，`tray` 调用托盘图标的点击处理函数；提供 `path` 时，调用路径上启用的菜单项。禁用项、分隔线、子菜单或不存在的菜单项会返回错误，不会调用处理函数。
+
+```json
+{"id": 8, "method": "trays"}
+{"id": 9, "method": "trayMenu", "params": {"id": "player"}}
+{"id": 10, "method": "tray", "params": {"id": "player", "path": ["Playback", "Next"]}}
+```
+
 ### menu
 
 像菜单栏那样，按路径上的标签选择应用菜单中的菜单项，并在该项的 `Click` 返回后作出回答：
@@ -189,7 +207,7 @@ ui.Button("Add").Key("add")
 {"id": 6, "method": "menu", "params": {"path": ["File", "New Window"]}}
 ```
 
-在 Linux 和 Windows 上，它从窗口的菜单栏中选择，菜单栏显示的就是应用菜单。Dock 和托盘图标的菜单，以及打开的上下文菜单，都不在范围内：系统在自己的事件循环中显示上下文菜单，插件并非在每个平台上都能从中选择，所以不要用 `input` 右键打开上下文菜单。用 [ui.Tester](../ui/testing.md) 测试它们，其 `RightClick` 和 `ChooseMenuItem` 会打开视图的上下文菜单并从中选择。
+在 Linux 和 Windows 上，它从窗口的菜单栏中选择，菜单栏显示的就是应用菜单。Dock 菜单和打开的上下文菜单不在范围内：系统在自己的事件循环中显示上下文菜单，插件并非在每个平台上都能从中选择，所以不要用 `input` 右键打开上下文菜单。用 [ui.Tester](../ui/testing.md) 测试它们，其 `RightClick` 和 `ChooseMenuItem` 会打开视图的上下文菜单并从中选择。
 
 ### capture
 

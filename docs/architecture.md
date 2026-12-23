@@ -1480,7 +1480,8 @@ and committed, so building an app never needs Bun. The core wraps it with the
 window's configuration (`bridge.Script`) and every backend injects it at
 document start into the main frame. It installs:
 
-- `window.mygo`: `call(method, ...args)`, `callWith(method, args, options)`,
+- The runtime at `window.mygo` by default, or the property named by
+  `PageOptions.RuntimeName`, with `call(method, ...args)`, `callWith(method, args, options)`,
   `on(event, fn)`, `once`, the
   `window` controls (`minimize`, `toggleMaximize`, `isFullScreen`,
   `setSize`, `center`, …), `platform`,
@@ -1643,8 +1644,9 @@ Apps reach the injected runtime through the `mygo-runtime` npm package:
 `isMyGo`, `isCallError`, `runtime()` (which throws a helpful error outside a
 MyGo window) and the public types (`Runtime`, `WindowControls`,
 `WindowBounds`, `Platform`), which the bridge shares. It holds no transport of its own: it delegates to
-`window.mygo`, so the injected script stays the single implementation of the
-protocol. The template depends on `^<version>` from npm, released in step
+the runtime held by `window.__mygo`, falling back to `window.mygo` for older
+bridges. This also lets generated clients work when a page uses a custom
+runtime name. The template depends on `^<version>` from npm, released in step
 with the Go module.
 
 <!-- repository-only:start -->

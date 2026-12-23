@@ -307,6 +307,20 @@ func TestWebViewLocalClosesOnUnmount(t *testing.T) {
 	}
 }
 
+func TestWebViewRuntimeName(t *testing.T) {
+	w := NewWindow(WindowOptions{Hidden: true})
+	t.Cleanup(w.Destroy)
+	_, _, _, view := webViewWindowOpts(t, ui.NewSignal(true), WebViewOptions{
+		Page: PageOptions{RuntimeName: "desktop"},
+	})
+	if !strings.Contains(view.Opts.UserScripts[0].Source, `"runtimeName":"desktop"`) {
+		t.Error("the web view did not get its own runtime name")
+	}
+	if strings.Contains(fakeWindow(w).Opts.UserScripts[0].Source, `"runtimeName":`) {
+		t.Error("the default bridge should omit the runtime name")
+	}
+}
+
 // The web view's page calls Go as a window's does, with its window and its
 // page as callers, and hears events emitted to its window.
 func TestWebViewPage(t *testing.T) {

@@ -780,9 +780,7 @@ func (e *engine) focusOrder() []nodeID {
 		if n.flags&(flagFocusable|flagTextInput) != 0 && e.shown(id) && (id == e.focused || e.skipTab == nil || !e.skipTab(id)) {
 			order = append(order, id)
 		}
-		for c := n.first; c != 0; c = e.n(c).next {
-			walk(c)
-		}
+		e.eachChildInOrder(id, walk)
 		for _, r := range anchored[id] {
 			walk(r)
 		}
@@ -794,6 +792,35 @@ func (e *engine) focusOrder() []nodeID {
 		}
 	}
 	return order
+}
+
+// pinnedHeader is a list whose header pinned at the top is linked after
+// its rows, to paint over them (virtual.tabPinned).
+type pinnedHeader interface{ tabPinned() (pinned, next nodeID) }
+
+// eachChildInOrder calls fn with the children of id in the order Tab and
+// focus groups go through them: tree order, but a list's pinned header
+// comes where it stands among its rows.
+func (e *engine) eachChildInOrder(id nodeID, fn func(nodeID)) {
+	var pinned, next nodeID
+	if x := e.ext[id]; x != nil {
+		if p, ok := x.virt.(pinnedHeader); ok {
+			pinned, next = p.tabPinned()
+		}
+	}
+	walked := pinned == 0
+	for c := e.n(id).first; c != 0; c = e.n(c).next {
+		if c == next && !walked {
+			fn(pinned)
+			walked = true
+		}
+		if c != pinned {
+			fn(c)
+		} else if !walked {
+			fn(c)
+			walked = true
+		}
+	}
 }
 
 // shortcutHeld reports whether a window shortcut must wait because its

@@ -1735,6 +1735,80 @@ func TestRegisterFont(t *testing.T) {
 	}
 }
 
+// Registering a font forgets the layouts of the styles that name its
+// family alone, and the ones that fell back for a glyph, which it may
+// cover: the layouts of other families still draw, as they would have,
+// where registering a book's faces once laid out every window's text
+// again (#245).
+func TestRegisterFontKeepsOtherLayouts(t *testing.T) {
+	const family = "MyGo Test Registered"
+	s := newSystem()
+	lay := func(text, family string) *Layout {
+		return s.Layout(Params{Text: text, Style: Style{Size: 20, Family: family}})
+	}
+	span := func(family string) *Layout {
+		return s.Layout(Params{Text: "a b", Style: Style{Size: 20}, Spans: EncodeSpans([]Span{{End: 1, Family: family}})})
+	}
+	mine, spanned := lay("Mine", family), span(family)
+	other, plain, otherSpan := lay("Other", "Go Mono"), lay("Plain", ""), span("Go Smallcaps")
+	made := s.LayoutsMade()
+	if err := s.RegisterFont(goregular.TTF, family); err != nil {
+		t.Fatal(err)
+	}
+	if got := lay("Mine", family); got == mine {
+		t.Error("the layout of the family registered is the one made before")
+	} else if got.Lines[0].Glyphs[0].Font == mine.Lines[0].Glyphs[0].Font {
+		t.Error("the layout of the family registered draws with the font it drew with before")
+	}
+	if got := span(family); got == spanned {
+		t.Error("the layout of a span that names the family registered is the one made before")
+	}
+	for name, l := range map[string]*Layout{"another family": other, "no family": plain, "a span of another family": otherSpan} {
+		got := s.Layout(l.Params)
+		if got != l {
+			t.Errorf("the layout of %s was made anew, which the font cannot change", name)
+		} else if fresh := newSystem().Layout(l.Params); fresh.Width != got.Width || len(fresh.Lines) != len(got.Lines) {
+			t.Errorf("the layout of %s kept is %v×%d, which a system made after the registration lays out %v×%d",
+				name, got.Width, len(got.Lines), fresh.Width, len(fresh.Lines))
+		}
+	}
+	if now := s.LayoutsMade(); now != made+2 {
+		t.Errorf("the registration made %d layouts anew, not 2", int64(now)-int64(made))
+	}
+}
+
+// A layout that drew a glyph from a font its styles do not name fell back
+// for it, and any font registered may cover that glyph: the layout is
+// made anew, whatever family it names.
+func TestRegisterFontForgetsLayoutsThatFellBack(t *testing.T) {
+	s := newSystem()
+	p := Params{Text: "日本語", Style: Style{Size: 20, Family: "Go Mono"}}
+	l := s.Layout(p)
+	if !s.fellBack(l, p, nil) {
+		t.Skip("no font of the system covers 日本語")
+	}
+	if err := s.RegisterFont(goregular.TTF, "MyGo Test Fallback Unrelated"); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Layout(p); got == l {
+		t.Error("a layout that fell back for a glyph is kept")
+	}
+}
+
+// A font registered under no family is found under its own, which the
+// layouts naming it must not keep drawing without.
+func TestRegisterFontUnderOwnFamilyForgetsItsLayouts(t *testing.T) {
+	s := newSystem()
+	p := Params{Text: "Mono", Style: Style{Size: 20, Family: "Go Mono"}}
+	l := s.Layout(p)
+	if err := s.RegisterFont(gomono.TTF, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Layout(p); got == l {
+		t.Error("a layout naming the family of the font registered is kept")
+	}
+}
+
 // An app's fonts (RegisterAppFont) reach Shared and every System New
 // makes, as a Tester's window has: one made before them takes them at its
 // next layout, one made after before its first. Go Mono is monospaced, so

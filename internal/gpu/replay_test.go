@@ -214,3 +214,28 @@ func TestReplayNeedsTheDiffersScene(t *testing.T) {
 		t.Errorf("NoReplay replayed %d ops", n)
 	}
 }
+
+// TestReplayAfterLastInstances replays ops that make no instances, after
+// the last of the frame's, which a hole or an effect made: neither notes
+// what put it in its batch, as they do not replay.
+func TestReplayAfterLastInstances(t *testing.T) {
+	for _, last := range []scene.Op{
+		{Kind: scene.OpHole, Rect: scene.Rect{X: 50, Y: 50, W: 20, H: 20}},
+		{Kind: scene.OpEffect, Rect: scene.Rect{X: 50, Y: 50, W: 20, H: 20}},
+	} {
+		s := &scene.Scene{Width: 200, Height: 200, Effects: []scene.EffectOp{{Effect: gputest.TintEffect}}}
+		for i := range 4 {
+			s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: float32(i * 20), W: 10, H: 10}, Color: scene.Color{A: 100}})
+		}
+		empty := scene.Op{Kind: scene.OpFill, Color: scene.Color{A: 100}}
+		s.Ops = append(s.Ops, last, empty, empty)
+		for _, c := range replayConfigs {
+			replayFrames(t, s, c.set, 6, func(step int) string {
+				if s.Ops[0].Color.R++; step == 3 {
+					s.Ops = s.Ops[:6] // one alone, not a run
+				}
+				return "color"
+			})
+		}
+	}
+}

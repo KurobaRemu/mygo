@@ -1651,6 +1651,21 @@ func (v *virtual[T, K]) lag(now time.Time) float64 {
 	return v.lagFrom * (1 - v.glide.progress(t))
 }
 
+// tabPinned returns the pinned header, which paints after the rows
+// scrolling under it, and the row after it among the items, which Tab
+// reaches after it (focusOrder): none, 0.
+func (v *virtual[T, K]) tabPinned() (pinned, next nodeID) {
+	if v.stuck == nil {
+		return 0, 0
+	}
+	for _, r := range v.order {
+		if r != v.stuck && r.i > v.stuck.i {
+			return v.stuck.node, r.node
+		}
+	}
+	return v.stuck.node, 0
+}
+
 // stick pins the header of the section at the top of the view there,
 // pushed up by the next header as it comes: its row is made if it is not.
 func (v *virtual[T, K]) stick(l, t float32) {

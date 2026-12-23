@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+
+	"github.com/egoist/mygo/internal/platform"
+	"github.com/egoist/mygo/internal/surface"
 )
 
 // NewTray tells the icon what it was made with: its image, title, tool
@@ -52,6 +55,59 @@ func TestTrayOptions(t *testing.T) {
 	}
 	if got := fb.TrayStates()[before+2]; got.Title != "" || string(got.Image) != "" || !got.Destroyed {
 		t.Fatalf("after the refused image the icon was told %+v", got)
+	}
+}
+
+// TestTrayAutomationHook exposes a tray's metadata and menu through the
+// optional inspector hook, invokes nested and normal items on the main thread,
+// and removes the tray when it is destroyed.
+func TestTrayAutomationHook(t *testing.T) {
+	old := surface.TrayAutomate
+	t.Cleanup(func() { surface.TrayAutomate = old })
+	var inspected surface.TrayAutomation
+	removed := false
+	surface.TrayAutomate = func(tr surface.TrayAutomation) func() {
+		inspected = tr
+		return func() { removed = true }
+	}
+	normal, nested := 0, 0
+	menu := NewMenu([]*MenuItem{
+		{Label: "Play", Click: func(*MenuItem, *Window) { normal++ }},
+		{Label: "Playback", Submenu: []*MenuItem{
+			{Label: "Next", Checked: true, Click: func(*MenuItem, *Window) { nested++ }},
+		}},
+		{Label: "Disabled", Disabled: true, Click: func(*MenuItem, *Window) { t.Error("disabled item clicked") }},
+		Separator(),
+	})
+	tray, err := NewTray(TrayOptions{ID: "player", Title: "Player", ToolTip: "Now playing", Menu: menu})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected.ID() != "player" || inspected.Title() != "Player" || inspected.ToolTip() != "Now playing" {
+		t.Fatalf("tray metadata: %q %q %q", inspected.ID(), inspected.Title(), inspected.ToolTip())
+	}
+	snap := inspected.Menu()
+	if snap == nil || len(snap.Items) != 4 || snap.Items[1].Submenu == nil || !snap.Items[1].Submenu.Items[0].Checked {
+		t.Fatalf("tray menu snapshot: %+v", snap)
+	}
+	if got := inspected.Invoke(snap.Items[0].ID); got != nil || normal != 1 {
+		t.Fatalf("normal item: %v, callback count %d", got, normal)
+	}
+	if got := inspected.Invoke(snap.Items[1].Submenu.Items[0].ID); got != nil || nested != 1 {
+		t.Fatalf("nested item: %v, callback count %d", got, nested)
+	}
+	if got := inspected.Invoke(snap.Items[2].ID); got == nil || normal != 1 {
+		t.Fatalf("disabled item: %v, callback count %d", got, normal)
+	}
+	if got := inspected.Invoke(snap.Items[3].ID); got == nil {
+		t.Fatal("separator was clickable")
+	}
+	if snap.Items[3].Type != platform.MenuItemSeparator {
+		t.Fatalf("separator type %v", snap.Items[3].Type)
+	}
+	tray.Destroy()
+	if !removed {
+		t.Error("destroyed tray remained in the inspector")
 	}
 }
 

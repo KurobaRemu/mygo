@@ -219,10 +219,17 @@ func (b *Builder) recordMeta(m instMeta) {
 	rp.meta = append(rp.meta[:n], m)
 }
 
-// endReplay notes, after the last op, how many opaque cores the frame drew.
+// endReplay notes, after the last op, how many opaque cores the frame drew,
+// and that the last instances, of effects and holes, never replay: the ops
+// after them, which made none, may.
 func (b *Builder) endReplay() {
-	if b.rp.recording {
-		b.rp.ops = append(b.rp.ops, opRecord{cores: int32(b.OpaqueCores)})
+	rp := &b.rp
+	if !rp.recording {
+		return
+	}
+	rp.ops = append(rp.ops, opRecord{cores: int32(b.OpaqueCores)})
+	for len(rp.meta) < len(b.Instances) {
+		rp.meta = append(rp.meta, instMeta{})
 	}
 }
 

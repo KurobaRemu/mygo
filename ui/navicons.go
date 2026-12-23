@@ -98,7 +98,8 @@ func (e *engine) along(id nodeID, dir navShape) navShape {
 // whether it is expanded, the page it is the current one of.
 type accessDescriber interface{ describe(n *platform.AccessNode) }
 
-// tabOrder returns the elements Tab goes through, in tree order, and
+// tabOrder returns the elements Tab goes through, in tree order (as
+// eachChildInOrder goes through a node's children), and
 // where those inside id start and end among them.
 func (e *engine) tabOrder(id nodeID) (order []nodeID, start, end int) {
 	var walk func(nodeID)
@@ -113,9 +114,7 @@ func (e *engine) tabOrder(id nodeID) (order []nodeID, start, end int) {
 		if n != id && nd.flags&(flagFocusable|flagTextInput) != 0 && nd.flags&flagDisabled == 0 && (e.skipTab == nil || !e.skipTab(n)) {
 			order = append(order, n)
 		}
-		for c := nd.first; c != 0; c = e.n(c).next {
-			walk(c)
-		}
+		e.eachChildInOrder(n, walk)
 		if n == id {
 			end = len(order)
 		}
@@ -212,9 +211,7 @@ func (e *engine) eachShown(id nodeID, fn func(nodeID)) {
 		return
 	}
 	fn(id)
-	for c := n.first; c != 0; c = e.n(c).next {
-		e.eachShown(c, fn)
-	}
+	e.eachChildInOrder(id, func(c nodeID) { e.eachShown(c, fn) })
 }
 
 // eachIn calls fn with id and the elements inside it, in tree order,

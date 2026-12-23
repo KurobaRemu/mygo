@@ -891,7 +891,17 @@ func TestBandsCoverWhatDraws(t *testing.T) {
 						if ir.W > 0 && ir.H > 0 {
 							inner = coverageOf(sdRound(px, py, ir, in.Inner) + 1)
 						}
-						draws = coverageOf(sdRound(px, py, r, in.Radii)-1)-inner > 0
+						if coverageOf(sdRound(px, py, r, in.Radii)-1)-inner > 0 {
+							for dy := float32(-1); dy <= 1 && !draws; dy++ {
+								for dx := float32(-1); dx <= 1 && !draws; dx++ {
+									inCov := float32(0)
+									if ir.W > 0 && ir.H > 0 {
+										inCov = coverageOf(sdRound(px+dx, py+dy, ir, in.Inner))
+									}
+									draws = coverageOf(sdRound(px+dx, py+dy, r, in.Radii))-inCov > 0
+								}
+							}
+						}
 					}
 					if !draws {
 						continue
@@ -1077,6 +1087,110 @@ func TestJoinBatches(t *testing.T) {
 			if bt.Joined != 0 {
 				t.Errorf("a batch joined classes: %+v", bt)
 			}
+		}
+	}
+}
+
+// TestSingleSideBorderTrim checks that a border-only fill with only one
+// positive side trims away the three zero-width sides so a wide divider draws
+// in one strip instead of four, and emits nothing when that side lies outside
+// the clip (#4139).
+func TestSingleSideBorderTrim(t *testing.T) {
+	line := scene.Color{R: 200, G: 200, B: 200, A: 255}
+	cases := []struct {
+		name  string
+		rect  scene.Rect
+		radii [4]float32
+		bw    [4]float32
+		want  Scissor
+	}{
+		{"bottom flat", scene.Rect{X: 10, Y: 60, W: 800, H: 60}, [4]float32{12, 12, 0, 0}, [4]float32{0, 0, 1, 0}, Scissor{9, 117, 811, 121}},
+		{"top flat", scene.Rect{X: 10, Y: 60, W: 800, H: 60}, [4]float32{0, 0, 12, 12}, [4]float32{1, 0, 0, 0}, Scissor{9, 59, 811, 63}},
+		{"right flat", scene.Rect{X: 10, Y: 20, W: 60, H: 500}, [4]float32{12, 0, 0, 12}, [4]float32{0, 1, 0, 0}, Scissor{67, 19, 71, 521}},
+		{"left flat", scene.Rect{X: 10, Y: 20, W: 60, H: 500}, [4]float32{0, 12, 12, 0}, [4]float32{0, 0, 0, 1}, Scissor{9, 19, 13, 521}},
+	}
+	for _, c := range cases {
+		s := &scene.Scene{Width: 900, Height: 600, Ops: []scene.Op{
+			{Kind: scene.OpFill, Rect: c.rect, Radii: c.radii, Border: c.bw, BorderColor: line},
+		}}
+		var b Builder
+		b.Build(s, nil)
+		if len(b.Batches) != 1 || len(b.Instances) != 1 {
+			t.Errorf("%s: got %d batches / %d instances, want 1 / 1", c.name, len(b.Batches), len(b.Instances))
+			continue
+		}
+		if b.Batches[0].Scissor != c.want {
+			t.Errorf("%s: scissor %v, want %v", c.name, b.Batches[0].Scissor, c.want)
+		}
+	}
+	// A bottom-only border whose bottom edge lies below the clip draws nothing.
+	clipped := &scene.Scene{Width: 900, Height: 600, Ops: []scene.Op{
+		{Kind: scene.OpPushClip, Rect: scene.Rect{X: 0, Y: 0, W: 900, H: 100}},
+		{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 60, W: 800, H: 60}, Border: [4]float32{0, 0, 1, 0}, BorderColor: line},
+		{Kind: scene.OpPopClip},
+	}}
+	var b Builder
+	b.Build(clipped, nil)
+	if len(b.Instances) != 0 {
+		t.Errorf("clipped single-side border emitted %d instances, want 0", len(b.Instances))
+	}
+}
+
+// TestJoinPlainGlyph checks that joinLast merges interleaved plain fills (up
+// to joinGlyphArea) with large glyph or subpixel glyph batches into their
+// two-class shader, while keeping large plain backgrounds in ClassPlain and
+// preventing a subsequent small batch of another class from widening a large
+// Plain|Subpixel batch into ClassGeneral (#4139).
+func TestJoinPlainGlyph(t *testing.T) {
+	atlas := scene.NewAtlas(4, 128, 128)
+	mask := scene.NewAtlas(1, 128, 128)
+	ink := scene.Color{R: 30, G: 30, B: 34, A: 255}
+	pill := scene.Color{R: 230, G: 232, B: 238, A: 255}
+	for _, subpixel := range []bool{false, true} {
+		wantClass := ClassGlyph
+		if subpixel {
+			wantClass = ClassSubpixel
+		}
+		s := &scene.Scene{Width: 800, Height: 600, MaskAtlas: mask, ColorAtlas: atlas}
+		addGlyphs := func(y float32, n int) {
+			start := int32(len(s.Glyphs))
+			for i := range n {
+				s.Glyphs = append(s.Glyphs, scene.Glyph{
+					X: float32(10 + (i%30)*18), Y: y + float32(i/30)*22,
+					W: 16, H: 20, U: 0, V: 0, UW: 16, VH: 20, Color: ink, Subpixel: subpixel,
+				})
+			}
+			s.Ops = append(s.Ops, scene.Op{Kind: scene.OpGlyphs, Start: start, End: int32(len(s.Glyphs))})
+		}
+		// Large pane background (> joinGlyphArea): must keep ClassPlain.
+		s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 0, Y: 0, W: 800, H: 600}, Color: scene.Color{R: 255, G: 255, B: 255, A: 255}})
+		// Interleaved large glyph runs (> joinArea each) and pill fills (<= joinGlyphArea): must join into one two-class batch.
+		addGlyphs(20, 90) // ~36,000 px² > joinArea
+		s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 100, W: 200, H: 100}, Radii: scene.Uniform(6), Color: pill})
+		addGlyphs(220, 90)
+		s.Ops = append(s.Ops, scene.Op{Kind: scene.OpFill, Rect: scene.Rect{X: 10, Y: 300, W: 150, H: 80}, Radii: scene.Uniform(6), Color: pill})
+		addGlyphs(400, 90)
+		// A small shadow after the large joined batch must stay separate instead of widening it.
+		s.Ops = append(s.Ops, scene.Op{Kind: scene.OpShadow, Rect: scene.Rect{X: 10, Y: 520, W: 20, H: 20}, Color: scene.Color{A: 60}, Blur: 4})
+
+		b := Builder{Classes: true, NoCull: true}
+		b.Build(s, nil)
+		type got struct {
+			count  int
+			class  Class
+			joined uint32
+		}
+		want := []got{
+			{1, ClassPlain, 0},
+			{272, ClassGeneral, 1<<ClassPlain | 1<<wantClass},
+			{1, ClassShadow, 0},
+		}
+		var have []got
+		for _, bt := range b.Batches {
+			have = append(have, got{bt.Count, bt.Class, bt.Joined})
+		}
+		if !slices.Equal(have, want) {
+			t.Errorf("subpixel=%v: batches %+v, want %+v", subpixel, have, want)
 		}
 	}
 }

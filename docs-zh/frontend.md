@@ -168,7 +168,9 @@ window.mygo.on("plugin-reply", (reply) => { ... });
 
 ## mygo-runtime 包
 
-MyGo 把它的运行时作为 `window.mygo` 注入每个页面。新项目依赖的 `mygo-runtime` npm 包为它提供类型和导入方式；生成的客户端就建立在它之上。
+MyGo 默认把运行时作为 `window.mygo` 注入每个页面。新项目依赖的 `mygo-runtime` npm 包为它提供类型和导入方式，生成的客户端也基于这个包。
+
+如果网页自身需要使用 `window.mygo`，可以在窗口或 Web 视图的选项中设置 `Page: mygo.PageOptions{RuntimeName: "desktop"}`。从预加载脚本开始，就可以通过 `window.desktop` 访问运行时。请选择未占用的属性名。如果浏览器已占用该名称或 MyGo 保留了该名称，运行时会回退到 `window.mygo`。配套版本的 `mygo-runtime` 包和生成的客户端支持这两种名称。改名不会改变页面的信任范围。
 
 ```ts
 import { currentWindow, isMyGo, onFileDrop, runtime } from "mygo-runtime";
@@ -410,9 +412,9 @@ win.Page().SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOpt
 
 ## 预加载脚本
 
-`PageOptions.PreloadScript` 在窗口的每个页面中运行 JavaScript，且早于页面自己的脚本，此时 `window.mygo` 已存在。
+`PageOptions.PreloadScript` 在窗口的每个页面中运行 JavaScript，且早于页面自己的脚本，此时 MyGo 运行时已经可用。
 
-它只在顶层框架中运行。`PreloadAllFrames` 让它也在页面的 iframe 中运行，无论 iframe 的源是什么，且在每个 iframe 启动时运行，浏览器需要这样才能看到从其他站点嵌入的播放器加载了什么。iframe 中没有 `window.mygo`：要把 iframe 发现的内容告诉页面，请发送到 `window.top`。
+它只在顶层框架中运行。`PreloadAllFrames` 让它也在页面的 iframe 中运行，无论 iframe 的源是什么，且在每个 iframe 启动时运行，浏览器需要这样才能看到从其他站点嵌入的播放器加载了什么。iframe 中没有 MyGo 运行时。要把 iframe 发现的内容告诉页面，请发送到 `window.top`。
 
 ## 网页检查器
 

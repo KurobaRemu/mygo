@@ -340,3 +340,118 @@ func TestPopoverSwallowOutsideKeepsModalOpen(t *testing.T) {
 		}
 	}
 }
+
+// TestALayerGoesToItsExitWithWhatItHolds: a tip or a popover's panel
+// whose own Exit fades it out takes what it holds along, as an element
+// leaving in the view does, where what it held left at once and the
+// root faded empty.
+func TestALayerGoesToItsExitWithWhatItHolds(t *testing.T) {
+	fade := style.Of(style.Width(60), style.Height(60), Animate(slowLinear), style.Enter(style.Opacity(0)), style.Exit(style.Opacity(0)))
+	red := func() { Box().Style(style.Width(60), style.Height(60), style.Background(style.RGB(255, 0, 0))) }
+	for name, layer := range map[string]func(anchor Element, open *Signal[bool]){
+		"TooltipBase": func(anchor Element, _ *Signal[bool]) {
+			TooltipBase(anchor, "tip", func(tip Element) { tip.Style(fade).Children(red) })
+		},
+		"PopoverBase": func(anchor Element, open *Signal[bool]) {
+			PopoverBase(anchor, open, func(p Element) { p.Style(fade).Children(red) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			open := NewSignal(false)
+			tt := NewTester(func() {
+				Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(255, 255, 255)), style.Padding(40), style.Align(style.Start)).Children(func() {
+					layer(Box().Label("anchor").Style(style.Width(40), style.Height(20)), open)
+				})
+			}, 200, 200)
+			tt.MoveTo(Point{60, 50})
+			open.Set(true)
+			for i := 0; i < 50 && len(tt.e.layers) == 0; i++ {
+				tt.Advance(50 * time.Millisecond)
+			}
+			if len(tt.e.layers) == 0 {
+				t.Fatal("nothing shows")
+			}
+			r := tt.e.n(tt.e.layers[0].root)
+			g := func() uint8 { return tt.Image().RGBAAt(int(r.x+r.w/2), int(r.y+r.h/2)).G }
+			tt.Advance(2 * time.Second)
+			if v := g(); v != 0 {
+				t.Fatalf("once in, G=%d", v)
+			}
+			open.Set(false)
+			tt.MoveTo(Point{190, 190})
+			tt.Advance(16 * time.Millisecond)
+			tt.Advance(500 * time.Millisecond)
+			if v := g(); v < 110 || v > 145 {
+				t.Errorf("halfway out, G=%d, want about 128: what the layer holds goes with it", v)
+			}
+			tt.Advance(time.Second)
+			if v := g(); v != 255 {
+				t.Errorf("once out, G=%d", v)
+			}
+			tt.Advance(time.Second)
+			if n := len(tt.e.layers); n != 0 {
+				t.Errorf("%d layers stay once what they held went", n)
+			}
+		})
+	}
+}
+
+// TestALayerWhoseRootCannotGoToItsExitLetsItsChildrenGoToTheirs: under
+// Reduce Motion a root whose Exit only moves it has nothing to play, and
+// a child with an Exit of its own still fades in the layer left behind.
+func TestALayerWhoseRootCannotGoToItsExitLetsItsChildrenGoToTheirs(t *testing.T) {
+	open := NewSignal(false)
+	tt := NewTester(func() {
+		Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(255, 255, 255)), style.Padding(40), style.Align(style.Start)).Children(func() {
+			PopoverBase(Box().Label("anchor").Style(style.Width(40), style.Height(20)), open, func(p Element) {
+				p.Style(Animate(&Transition{Animation: Animation{Duration: time.Second, Ease: Linear}, Pose: true}), style.Exit(style.Y(-8))).Children(func() {
+					Box().Style(style.Width(60), style.Height(60), style.Background(style.RGB(255, 0, 0)), Animate(slowLinear), style.Exit(style.Opacity(0)))
+				})
+			})
+		})
+	}, 200, 200)
+	tt.SetReduceMotion(true)
+	open.Set(true)
+	tt.Advance(2 * time.Second)
+	open.Set(false)
+	tt.Frame()
+	tt.Advance(16 * time.Millisecond)
+	if n := len(tt.e.layers); n != 1 || !tt.e.layers[0].ghost {
+		t.Errorf("%d layers just after it closed; want the one its child fades out in", n)
+	}
+}
+
+// TestALayerGoesToItsExitWithWhatItsChildrenHold: what the root holds
+// inside a child of no Exit of its own goes with the root too, beside an
+// element there with an Exit of its own.
+func TestALayerGoesToItsExitWithWhatItsChildrenHold(t *testing.T) {
+	fade := style.Of(style.Width(60), style.Height(60), Animate(slowLinear), style.Enter(style.Opacity(0)), style.Exit(style.Opacity(0)))
+	tt := NewTester(func() {
+		Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.RGB(255, 255, 255)), style.Padding(40), style.Align(style.Start)).Children(func() {
+			TooltipBase(Box().Label("anchor").Style(style.Width(40), style.Height(20)), "tip", func(tip Element) {
+				tip.Style(fade).Children(func() {
+					Column().Children(func() {
+						Box().Style(style.Width(60), style.Height(60), style.Background(style.RGB(255, 0, 0)))
+						Box().Style(style.Width(60), style.Height(1), Animate(slowLinear), style.Exit(style.Opacity(0)))
+					})
+				})
+			})
+		})
+	}, 200, 200)
+	tt.MoveTo(Point{60, 50})
+	for i := 0; i < 50 && len(tt.e.layers) == 0; i++ {
+		tt.Advance(50 * time.Millisecond)
+	}
+	if len(tt.e.layers) == 0 {
+		t.Fatal("no tip")
+	}
+	r := tt.e.n(tt.e.layers[0].root)
+	g := func() uint8 { return tt.Image().RGBAAt(int(r.x+r.w/2), int(r.y+20)).G }
+	tt.Advance(2 * time.Second)
+	tt.MoveTo(Point{190, 190})
+	tt.Advance(16 * time.Millisecond)
+	tt.Advance(500 * time.Millisecond)
+	if v := g(); v < 110 || v > 145 {
+		t.Errorf("halfway out, G=%d, want about 128", v)
+	}
+}

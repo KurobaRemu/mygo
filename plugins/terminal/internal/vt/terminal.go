@@ -128,6 +128,7 @@ const (
 	optColorCursor         = 13
 	optColorPalette        = 14
 	optKittyImageLimit     = 15
+	optSelection           = 21
 	optDefaultCursorStyle  = 22
 	optDefaultCursorBlink  = 23
 	optPwdChanged          = 25
@@ -544,19 +545,27 @@ func (t *Terminal) Hyperlink(ref GridRef) string {
 
 // SetSelection selects s, or nothing when s is nil.
 func (t *Terminal) SetSelection(s *Selection) {
-	t.set(21, unsafe.Pointer(s))
+	t.set(optSelection, unsafe.Pointer(s))
+}
+
+// Selection returns the selection's anchor and moving end. Its grid
+// references cannot be kept across output, scrolling or resizing.
+func (t *Terminal) Selection() (Selection, bool) {
+	s := Selection{size: unsafe.Sizeof(Selection{})}
+	ok := t.get(dataSelection, unsafe.Pointer(&s)) == nil
+	return s, ok
 }
 
 // ExtendSelection moves the selection's logical end to ref, keeping its
 // original anchor even for a reversed selection. Read a fresh snapshot:
 // grid references cannot be kept across output, scrolling or resizing.
 func (t *Terminal) ExtendSelection(ref GridRef) bool {
-	s := Selection{size: unsafe.Sizeof(Selection{})}
-	if t.get(31, unsafe.Pointer(&s)) != nil {
+	s, ok := t.Selection()
+	if !ok {
 		return false
 	}
 	s.end, s.rectangle = ref, false
-	return t.set(21, unsafe.Pointer(&s)) == nil
+	return t.set(optSelection, unsafe.Pointer(&s)) == nil
 }
 
 // SelectAll returns a selection of everything, scrollback included.

@@ -361,11 +361,12 @@ func (r *Renderer) begin() error {
 			r.end()
 			return err
 		}
-		r.empty = im
 		if err := r.uploadImage(im, make([]byte, 4), 4, 4, []rectXYWH{{w: 1, h: 1}}); err != nil {
+			r.drop(im)
 			r.end()
 			return err
 		}
+		r.empty = im
 	}
 	return nil
 }
@@ -522,20 +523,24 @@ func (r *Renderer) syncAtlas(t *atlasImage, a *scene.Atlas, format uint32) error
 	}
 	if t.im == nil || t.gen != a.Generation() || t.im.w != a.W || t.im.h != a.H {
 		r.drop(t.im)
+		t.im = nil
 		im, err := r.newImage(a.W, a.H, format, imageUsageSampled|imageUsageTransferDst)
 		if err != nil {
-			t.im = nil
+			return err
+		}
+		if err := r.uploadImage(im, a.Pix, a.W*a.BPP, a.BPP, []rectXYWH{{w: a.W, h: a.H}}); err != nil {
+			r.drop(im)
 			return err
 		}
 		t.im, t.gen, t.ver = im, a.Generation(), a.Version()
-		return r.uploadImage(im, a.Pix, a.W*a.BPP, a.BPP, []rectXYWH{{w: a.W, h: a.H}})
+		return nil
 	}
 	rects, full := a.Changes(t.gen, t.ver)
 	if full {
 		rects = []image.Rectangle{image.Rect(0, 0, a.W, a.H)}
 	}
-	t.ver = a.Version()
 	if len(rects) == 0 {
+		t.ver = a.Version()
 		return nil
 	}
 	up := make([]rectXYWH, 0, len(rects))
@@ -545,7 +550,11 @@ func (r *Renderer) syncAtlas(t *atlasImage, a *scene.Atlas, format uint32) error
 			up = append(up, rectXYWH{rc.Min.X, rc.Min.Y, rc.Dx(), rc.Dy(), rc.Min.X, rc.Min.Y})
 		}
 	}
-	return r.uploadImage(t.im, a.Pix, a.W*a.BPP, a.BPP, up)
+	if err := r.uploadImage(t.im, a.Pix, a.W*a.BPP, a.BPP, up); err != nil {
+		return err // the next frame uploads them
+	}
+	t.ver = a.Version()
+	return nil
 }
 
 // imageTexture returns the view of an image's image, uploading it when

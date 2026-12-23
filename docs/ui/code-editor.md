@@ -268,7 +268,16 @@ st.OnInput = func(ev editor.InputEvent) bool {
 - `LineNumbers` (`LineNumbersOn`, `LineNumbersRelative`, `LineNumbersOff`),
   `GutterDigits` (3 when zero), `GutterPadding` (the space between the
   gutter and the text: 4 DIPs with a gutter and 8 without when zero, none
-  when negative), `GutterMarks`, and `OnGutterClick`.
+  when negative), `GutterMarks`, and `OnGutterClick`. A `GutterMark` is a
+  dot in its `Color`, or with `Icon` set to `GutterError`, `GutterWarning`,
+  `GutterInfo` or `GutterBookmark` that icon, for which the gutter widens
+  (a bookmark beside another icon on its line is a small dot); its
+  `Tooltip` shows as an element's tooltip does while the pointer rests on
+  the mark. `GutterMarkColumn` keeps the icons' column from the start, so
+  the text does not move as the first is set; `GutterMarkHint` shows a
+  mark faintly on the line under the pointer that has none, offering one,
+  with its `Tooltip`; and `OnGutterMarkClick` gets a click in the icons'
+  column, which then does not reach `OnGutterClick`.
 - In `View`, `Theme.ActiveLineGutter` fills the gutter on lines with a caret,
   including wrapped rows. `DiffView` uses its diff gutter styling even when
   `DiffState.Editable` is enabled. `Theme.GutterBorder` draws a separator

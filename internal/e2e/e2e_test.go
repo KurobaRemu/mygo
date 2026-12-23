@@ -587,6 +587,31 @@ func newWindow(t *testing.T, opts mygo.WindowOptions) *mygo.Window {
 	return w
 }
 
+func TestRuntimeName(t *testing.T) {
+	for _, name := range []string{"", "desktop", "__mygo", "location"} {
+		t.Run("name="+name, func(t *testing.T) {
+			w := newWindow(t, mygo.WindowOptions{Hidden: true, Page: mygo.PageOptions{
+				RuntimeName:   name,
+				PreloadScript: `window.atStart = window.desktop || window.mygo`,
+			}})
+			if err := w.Page().LoadURL("app://localhost/session/runtime"); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, w, "document.title === 'runtime'")
+			if name == "desktop" {
+				if mustEval(t, w, `window.atStart === window.desktop && !("mygo" in window)`) != true {
+					t.Fatal("the custom name should leave window.mygo free")
+				}
+			} else if mustEval(t, w, `window.atStart === window.mygo`) != true {
+				t.Fatal("empty and reserved names should use the default")
+			}
+			if got := mustEval(t, w, `window.atStart.call("Greeter.Greet", "page")`); got != "Hello, page!" {
+				t.Errorf("call through the runtime: %v", got)
+			}
+		})
+	}
+}
+
 func TestIPCAndProtocol(t *testing.T) {
 	w := newWindow(t, mygo.WindowOptions{Title: "IPC", Width: 400, Height: 300})
 	var dom atomic.Bool

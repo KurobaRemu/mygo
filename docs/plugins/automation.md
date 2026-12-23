@@ -122,20 +122,28 @@ connections.
 | `invalid_request` | No method, params the method does not take, or values it cannot use. |
 | `unknown_method` | No such method. |
 | `no_window` | No window has the ID, or the app has none. |
+| `no_tray` | No active tray matches the selector. |
+| `no_tray_menu` | The selected tray has no menu. |
+| `no_tray_item` | No tray menu item matches the path. |
 | `no_element` | No element of the window's last frame has the ID or the key. |
 | `unsupported` | The window cannot do it, as reading the elements of a page. |
 | `timeout` | `idle` gave up after its `timeout`. |
 | `failed` | The app could not do it, as a script that threw. |
 
-Every method except `instance` and `windows` takes a `window`, the ID
-`windows` lists. The default is the focused window or, if none has focus,
-the first. Coordinates and sizes are
+Every method except `instance`, `windows` and the tray methods takes a
+`window`, the ID `windows` lists. The default is the focused window or, if
+none has focus, the first. The tray methods (`trays`, `trayMenu`, `tray`)
+take a tray selector instead, which may be left out when the app has one
+tray. Coordinates and sizes are
 in DIPs, relative to the window's content, as the elements' bounds are.
 
 | Method | Params | Result |
 | --- | --- | --- |
 | `instance` | | `{pid, started}` (discoverable instances only) |
 | `windows` | | `{windows: [{id, title, kind, url?, bounds, contentBounds, focused, visible}]}` |
+| `trays` | | `{trays: [{index, id?, title?, tooltip?, hasMenu, hasClick}]}` |
+| `trayMenu` | `tray?`, `index?`, `id?`, `title?`, `tooltip?` | `{tray, items}` |
+| `tray` | `tray?`, `index?`, `id?`, `title?`, `tooltip?`, `path?`, `action?` | `{}` |
 | `tree` | `window` | `{window, focus?, nodes: [...], announcements?}` |
 | `act` | `window`, `id` or `key`, `action`, `text?`, `from?`, `to?` | `{}` |
 | `input` | `window`, `events` | `{}` |
@@ -286,6 +294,23 @@ click focused, wait with `idle` in between. Input goes to windows of
 native UI; pages answer `unsupported`, and clients drive them with
 `eval`.
 
+### trayMenu and tray
+
+`trays` lists active tray icons in creation order. `trayMenu` returns the
+selected tray's nested menu items, including labels, roles, enabled and
+checked state, separators and submenus. With one tray, the selector may be
+omitted. With several trays, select by `index`, `id`, `title` or `tooltip`.
+
+`tray` invokes the tray icon's click handler when `path` is omitted, or an
+enabled menu item along `path` when it is supplied. A disabled item, a
+separator, a submenu or a missing item returns an error without invoking it.
+
+```json
+{"id": 8, "method": "trays"}
+{"id": 9, "method": "trayMenu", "params": {"id": "player"}}
+{"id": 10, "method": "tray", "params": {"id": "player", "path": ["Playback", "Next"]}}
+```
+
 ### menu
 
 Chooses an item of the application menu by the labels along its path, as
@@ -296,10 +321,10 @@ the menu bar does, and answers once the item's `Click` returned:
 ```
 
 On Linux and Windows it chooses from the window's menu bar, which shows
-the application menu. The menus of the Dock and of tray icons, and open
-context menus, are left out: the system shows a context menu in a loop
-of its own, which the plugin cannot choose from on every platform, so
-don't open one with a right click through `input`. Test them with
+the application menu. Dock menus and open context menus are left out: the
+system shows a context menu in a loop of its own, which the plugin cannot
+choose from on every platform, so don't open one with a right click through
+`input`. Test them with
 [ui.Tester](../ui/testing.md), whose `RightClick` and `ChooseMenuItem`
 open and choose from the view's context menus.
 

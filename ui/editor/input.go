@@ -465,6 +465,9 @@ func (ed *editor) pointerMove(ev InputEvent) bool {
 		ed.link = l
 		changed = true
 	}
+	if ed.hoverGutterMark() {
+		changed = true
+	}
 	h := &ed.hover
 	off := ed.textAt(ev.X, ev.Y)
 	// Trailing inlays are the exception: their caret deliberately stays
@@ -661,6 +664,10 @@ func (ed *editor) gutterPress(ev InputEvent) bool {
 			ed.toggleFoldLine(line)
 			return true
 		}
+	}
+	if mw := ed.markWidth(); ed.o.onMarkClick != nil && mw > 0 && ev.X >= 0 && ev.X < 3+mw {
+		ed.o.onMarkClick(line)
+		return true
 	}
 	if ed.o.onGutterClick != nil {
 		ed.o.onGutterClick(line)

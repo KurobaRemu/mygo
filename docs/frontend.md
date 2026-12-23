@@ -288,9 +288,17 @@ Some things reach every page, trusted or not:
 
 ## The mygo-runtime package
 
-MyGo injects its runtime into every page as `window.mygo`. The
+By default MyGo injects its runtime into every page as `window.mygo`. The
 `mygo-runtime` npm package, which new projects depend on, gives it types
 and imports; the generated client is built on it.
+
+If a page uses `window.mygo` for its own code, set
+`Page: mygo.PageOptions{RuntimeName: "desktop"}` on its window or web view.
+The runtime is then available as `window.desktop` from the preload script
+onward. Choose an unused property name. If the browser already provides it
+or MyGo reserves it, the runtime falls back to `window.mygo`.
+The matching `mygo-runtime` package and generated client work with either
+name. Changing the name leaves [trust](#trust) unchanged.
 
 ```ts
 import { currentWindow, isMyGo, onFileDrop, runtime } from "mygo-runtime";
@@ -645,11 +653,11 @@ app's window on the app: see [Windows](windows.md#pages).
 ## Preload scripts
 
 `PageOptions.PreloadScript` runs JavaScript in every page of the window
-before the page's own scripts, once `window.mygo` exists.
+before the page's own scripts, once the MyGo runtime is available.
 
 It runs in the top frame only. `PreloadAllFrames` runs it in the page's
 iframes too, of every origin, as each starts, which a browser needs to see
-what a player embedded from another site loads. `window.mygo` isn't in
+what a player embedded from another site loads. The runtime isn't in
 iframes: to tell the page what an iframe found, post it to `window.top`.
 
 ## The web inspector

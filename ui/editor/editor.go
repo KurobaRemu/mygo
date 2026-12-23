@@ -66,6 +66,9 @@ type options struct {
 	onHover             func(HoverRequest)
 	onDefinition        func(int)
 	onGutterClick       func(int)
+	markColumn          bool
+	markHint            GutterMark
+	onMarkClick         func(int)
 	contextMenu         func(m *ui.Menu)
 	onInput             func(InputEvent) bool
 	noInputMethod       bool
@@ -350,6 +353,10 @@ type editor struct {
 	pointer   ui.Point
 	pointerIn bool
 	hoverLine int
+	// markTip is the tooltip of the gutter mark under the pointer, and
+	// markTipAt the box its anchor covers (placeMarkTip).
+	markTip   string
+	markTipAt ui.Rect
 	// blinkAgain starts the caret's blink at the next frame, shown first,
 	// after the carets moved: the app may move them between frames, long
 	// after the last frame's time.
@@ -1194,6 +1201,7 @@ func (ed *editor) gutterWidth() float32 {
 	if len(ed.o.gutterMarks) > 0 && !ed.numbersOn() {
 		w += v.lineHeight * 0.7
 	}
+	w += ed.markWidth()
 	if w > 0 {
 		w += 4
 	}

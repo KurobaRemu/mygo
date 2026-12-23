@@ -1,6 +1,6 @@
 ---
 name: mygo-automation
-description: Drive a running MyGo app from the shell. Read the elements of its native UI as compact text with short refs, press, fill, click, type, send keys and wheel events, choose application menu items, evaluate scripts in windows showing a web page, wait for the UI to settle and read what changed, save screenshots.
+description: Drive a running MyGo app from the shell. Read the elements of its native UI as compact text with short refs, press, fill, click, type, send keys and wheel events, inspect and click application or tray menu items, evaluate scripts in windows showing a web page, wait for the UI to settle and read what changed, save screenshots.
 ---
 
 # mygo-automation
@@ -82,6 +82,14 @@ address too.
   of its own; run one command at a time in a session.
 
 ## Reading the UI
+
+`trays` lists active tray icons. `tray-menu` prints the selected tray's
+menu tree. `tray <label>...` invokes the tray icon when no labels are given,
+or a menu item by its labels when labels are given. Nested items use the same
+path convention as `menu`, for example `tray --id player Playback Next`.
+Select a tray with `--tray`, `--index`, `--id`, `--title` or `--tooltip` when
+more than one is active. Disabled items and separators return errors without
+invoking callbacks.
 
 `snapshot` prints the elements of a window of native UI, one per line, a
 child indented under the element shown above it, in tree order:
@@ -288,8 +296,9 @@ wrong. Errors from the app start with its code:
 
 ## Limits
 
-- Context menus, and the menus of the Dock and of tray icons, can't be
-  chosen: don't open a context menu with `click --button right`.
+- Context menus and Dock menus can't be chosen through this socket. Tray
+  icons and their menus are supported with `trays`, `tray-menu` and `tray`.
+  Don't open an unsupported context menu with `click --button right`.
 - Settling waits for frames asked for, not for timers the app set
   (`Context.After`) or work it does in the background: use `wait <sel>`
   or `wait --text` for those.
